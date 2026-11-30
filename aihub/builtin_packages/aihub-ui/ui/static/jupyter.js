@@ -5,7 +5,7 @@
 import { h, html, Component, useState, useEffect, useRef, useMemo, useCallback } from "./vendor/preact-htm.js";
 import { Ic } from "./icons.js";
 import { toast, guard, escPush, Seg, Modal, Switch, Pop, confirmBox, ask, CtxMenu, menuAt } from "./ui.js";
-import { Output, serializeNotebook, parseNotebook, cellsOf, fixCR, widgetEvent, widgetSnap } from "./notebook.js";
+import { Output, notebookJson, parseNotebook, cellsOf, fixCR, widgetEvent, widgetSnap } from "./notebook.js";
 import { Grid, drag } from "./sqlstudio.js";
 import { DataView, frameFromHtml, frameFromResource } from "./dataviz.js";
 import { Md } from "./blocks.js";
@@ -121,7 +121,53 @@ function AiSettings({ settings, models, post, setSettings }) {
     <p class="mute small" style="margin:6px 2px 0">Models come from your Claude settings, the same list as the chat model picker. Default = your Claude default.</p></div>`;
 }
 
-// ---------- a live kernel for one notebook: session (reused after a reload), a polling loop, and run-with-callback
+// ---------- one long poll for every kernel and terminal on the page (POST jupyter/mpoll). Browsers open at most 6 connections to a host:
+// a long poll per open notebook and terminal used them all, and every other request (save, run, completion, the chat) waited up to 15 s.
+// pollSub(api, {server, kind, id}, on) -> stop(). ON(answer) gets this channel's poll answer ({events, ch, closed} or {error}); it returns
+// the next cursor and may pause the channel for a while (return {after, pause: ms}).
+const PH = { subs: new Set(), ctl: null, on: false, wake: null, legacy: false };
+const pollSub = (api, key, on) => {
+  const s = { ...key, api, on, after: 0, until: 0 };
+  PH.subs.add(s);
+  if (PH.legacy) pollOne(s); else pollKick();
+  return () => { PH.subs.delete(s); if (!PH.legacy) pollKick(); };
+};
+const pollKick = () => { if (PH.ctl) PH.ctl.abort(); if (PH.wake) PH.wake(); if (!PH.on) pollLoop(); };
+const pollFeed = (s, a) => {                                              // one channel's answer -> its handler; the cursor and pause it returns
+  let v; try { v = s.on(a); } catch (x) { v = null; }
+  if (v && typeof v === "object") { if (v.after != null) s.after = v.after; if (v.pause) s.until = Date.now() + v.pause; }
+  else if (typeof v === "number") s.after = v;
+  if (a.error && !(v && v.pause)) s.until = Date.now() + 3000;
+};
+async function pollLoop() {
+  PH.on = true;
+  try {
+    while (PH.subs.size && !PH.legacy) {
+      const now = Date.now(), all = [...PH.subs], live = all.filter((s) => s.until <= now);
+      const next = Math.min(...all.map((s) => (s.until > now ? s.until - now : 15000)));
+      if (!live.length) { await new Promise((r) => { PH.wake = r; setTimeout(r, next); }); PH.wake = null; continue; }
+      const ctl = new AbortController(); PH.ctl = ctl;
+      let r;
+      try { r = await live[0].api("jupyter/mpoll", { method: "POST", body: { wait: Math.max(0, Math.min(15, (next - 50) / 1000)), subs: live.map((s) => ({ server: s.server, kind: s.kind, id: s.id, after: s.after })) }, signal: ctl.signal }); }
+      catch (e) {
+        if (ctl.signal.aborted) continue;                                 // a channel came or went: ask again with the new set
+        if (e.status === 404) { PH.legacy = true; [...PH.subs].forEach(pollOne); return; }   // a UI server from before jupyter/mpoll (not restarted yet)
+        live.forEach((s) => { if (PH.subs.has(s)) pollFeed(s, { error: e.message || "Lost the connection" }); });
+        continue;
+      } finally { if (PH.ctl === ctl) PH.ctl = null; }
+      live.forEach((s, i) => { if (PH.subs.has(s)) pollFeed(s, (r.subs || [])[i] || { error: "No answer" }); });
+    }
+  } finally { PH.on = false; }
+}
+async function pollOne(s) {                                               // the old way: a long poll of its own
+  while (PH.subs.has(s)) {
+    const w = s.until - Date.now(); if (w > 0) { await sleep(w); continue; }
+    let a; try { a = await s.api(`jupyter/poll?server=${enc(s.server)}&kind=${s.kind}&id=${enc(s.id)}&after=${s.after}&wait=15`); } catch (e) { a = { error: e.message || "Lost the connection" }; }
+    if (PH.subs.has(s)) pollFeed(s, a);
+  }
+}
+
+// ---------- a live kernel for one notebook: session (reused after a reload), its channel on the shared poll, and run-with-callback
 function useKernel(server, path, nbKernel, post, api, ready) {
   const [k, setK] = useState({ id: "", name: "", sid: "", state: "starting", err: "" }), [specs, setSpecs] = useState([]), [gen, setGen] = useState(0);
   const waiters = useRef({}), kid = useRef(""), kst = useRef("starting");
@@ -149,36 +195,32 @@ function useKernel(server, path, nbKernel, post, api, ready) {
   }, [server, path, ready, gen]);
   useEffect(() => {
     if (!k.id) return;
-    let stop = false, after = 0, chid = 0;
-    (async () => {
-      while (!stop) {
-        try {
-          const r = await api(`jupyter/poll?server=${enc(server)}&kind=k&id=${enc(k.id)}&after=${after}&wait=15`);
-          if (stop) return;
-          if (chid && r.ch !== chid) { chid = r.ch; after = 0; Object.values(waiters.current).forEach((w) => w.done({ status: "error", lost: true })); waiters.current = {}; continue; }
-          chid = r.ch;
-          for (const e of r.events) {
-            after = e.n;
-            if (e.t === "status" && e.c) {
-              const es = e.c.execution_state;                                   // busy, idle, starting, restarting (a restart or an auto-restart after a crash), dead
-              setK((x) => (x.state === "dead" ? x : { ...x, state: es === "busy" || es === "idle" ? es : es === "dead" ? "dead" : "starting", err: es === "dead" ? "The kernel died" : x.err }));
-              if (es === "restarting" || es === "dead") { dropAll(es === "dead" ? "The kernel died" : "The kernel restarted"); continue; }
-            }
-            if (widgetEvent(e)) continue;                                       // ipywidgets (tqdm.notebook bars ...): models live in notebook.js
-            const w = waiters.current[e.p];
-            // done = execute_reply (shell) AND status idle (iopub). They come on separate channels, so the reply often
-            // arrives before the last outputs: finishing on the reply alone dropped them. Same rule as the server's exec_wait.
-            if (!w) continue;
-            if (e.t === "execute_input" || (e.t === "status" && e.c && e.c.execution_state === "busy")) w.go();
-            if (e.t === "execute_reply") { w.reply = e.c; if (w.idle) w.done(e.c); else if (!w.t) w.t = setTimeout(() => w.done(w.reply), 3000); }
-            else if (e.t === "status") { if (e.c && e.c.execution_state === "idle") { w.idle = true; if (w.reply) w.done(w.reply); } }
-            else w.on(e);
-          }
-          if (r.closed) { setK((x) => ({ ...x, state: "dead", err: "Disconnected from the kernel." })); await sleep(2500); setK((x) => (x.state === "dead" && !x.err.startsWith("Disconnected") ? x : { ...x, state: "idle", err: "" })); }
-        } catch (e) { if (stop) return; setK((x) => ({ ...x, state: "dead", err: e.message })); await sleep(3000); }
+    let after = 0, chid = 0, lost = "";
+    return pollSub(api, { server, kind: "k", id: k.id }, (r) => {
+      if (r.error) { lost = r.error; setK((x) => ({ ...x, state: "dead", err: r.error })); return { after, pause: 3000 }; }
+      if (lost) { const was = lost; lost = ""; setK((x) => (x.state === "dead" && x.err === was ? { ...x, state: "idle", err: "" } : x)); }   // the poll is back
+      if (chid && r.ch !== chid) { chid = r.ch; Object.values(waiters.current).forEach((w) => w.done({ status: "error", lost: true })); waiters.current = {}; return (after = 0); }
+      chid = r.ch;
+      for (const e of r.events) {
+        after = e.n;
+        if (e.t === "status" && e.c) {
+          const es = e.c.execution_state;                                   // busy, idle, starting, restarting (a restart or an auto-restart after a crash), dead
+          setK((x) => (x.state === "dead" ? x : { ...x, state: es === "busy" || es === "idle" ? es : es === "dead" ? "dead" : "starting", err: es === "dead" ? "The kernel died" : x.err }));
+          if (es === "restarting" || es === "dead") { dropAll(es === "dead" ? "The kernel died" : "The kernel restarted"); continue; }
+        }
+        if (widgetEvent(e)) continue;                                       // ipywidgets (tqdm.notebook bars ...): models live in notebook.js
+        const w = waiters.current[e.p];
+        // done = execute_reply (shell) AND status idle (iopub). They come on separate channels, so the reply often
+        // arrives before the last outputs: finishing on the reply alone dropped them. Same rule as the server's exec_wait.
+        if (!w) continue;
+        if (e.t === "execute_input" || (e.t === "status" && e.c && e.c.execution_state === "busy")) w.go();
+        if (e.t === "execute_reply") { w.reply = e.c; if (w.idle) w.done(e.c); else if (!w.t) w.t = setTimeout(() => w.done(w.reply), 3000); }
+        else if (e.t === "status") { if (e.c && e.c.execution_state === "idle") { w.idle = true; if (w.reply) w.done(w.reply); } }
+        else w.on(e);
       }
-    })();
-    return () => { stop = true; };
+      if (r.closed) { setK((x) => ({ ...x, state: "dead", err: "Disconnected from the kernel." })); setTimeout(() => setK((x) => (x.state === "dead" && !x.err.startsWith("Disconnected") ? x : { ...x, state: "idle", err: "" })), 2500); return { after, pause: 2500 }; }
+      return after;
+    });
   }, [k.id, server]);
   // onStart: the kernel began THIS code (it queues requests while another cell runs: until then the cell only waits)
   const exec = useCallback((code, on, onStart) => {
@@ -266,7 +308,7 @@ const Cell = memo(function Cell({ c, i, last, sel, edit, fold, rs, aiOpen, marks
   // fold: "" (not a heading), "o" (open heading), "c:N:R" (collapsed: N cells hidden, R of them running)
   const [fN, fR] = fold && fold[0] === "c" ? fold.slice(2).split(":").map(Number) : [0, 0], folded = fold && fold[0] === "c";
   const mdView = c.type === "markdown" && !(sel && (edit || !c.src.trim()));
-  return html`<div class="nb-cw"><div id=${"nbc-" + c.key} tabindex="-1" class=${"nb-cell " + c.type + (sql ? " sql" : "") + (sel ? " sel" : "") + (running ? " run" : waiting ? " wait" : "") + (c.stale ? " stale" : "") + (folded ? " folded" : "")} onPointerDown=${() => F().select(c.key)} onContextMenu=${(e) => F().openCtx(c, e)}>
+  return html`<div class="nb-cw"><div id=${"nbc-" + c.key} tabindex="-1" class=${"nb-cell " + c.type + (sql ? " sql" : "") + (sel ? " sel" : "") + (running ? " run" : waiting ? " wait" : "") + (c.stale ? " stale" : "") + (folded ? " folded" : "")} onPointerDown=${() => F().select(c.key)} onFocusIn=${() => F().focused(c.key)} onContextMenu=${(e) => F().openCtx(c, e)}>
     <div class="nb-gut">${fold ? html`<button class=${"nbj-fold" + (folded ? "" : " o")} title=${folded ? "Expand this section" : "Collapse this section"} aria-label=${folded ? "Expand section" : "Collapse section"} aria-expanded=${!folded} onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => { e.stopPropagation(); F().toggleFold(c.key); }}>${Ic("right", 13)}</button>` : ""}${c.type === "code" ? html`<button class=${"nbj-run" + (running ? " busy" : waiting ? " wait" : "")} title=${running ? "Running: click to interrupt" : waiting ? "Waiting for the cell before it: click to stop the run" : "Run cell (Shift+Enter)"} aria-label=${running ? "Interrupt the kernel" : waiting ? "Waiting, stop the run" : "Run cell"} onClick=${(e) => { e.stopPropagation(); if (running || waiting) F().interrupt(); else F().runCell(c.key); }}>${running ? html`<i class="nbj-ring" aria-hidden="true"></i>${Ic("stop", 9)}` : waiting ? html`<span class="nbj-wait" aria-hidden="true">${Ic("clock", 14)}</span>` : Ic("play", 12)}</button><span class="mono nbj-n">${running ? html`<${Elapsed} key=${"r" + c.key}/>` : waiting ? "" : sql ? "sql" : ec ? "[" + ec + "]" : "[ ]"}</span>` : ""}</div>
     <div class="nb-body">
       <div class="nb-tools">
@@ -306,8 +348,10 @@ export const saveBlob = (blob, name) => { const url = URL.createObjectURL(blob),
 // ---------- the notebook
 function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, onExpose, onOutline, onFileMenu, onRunState, regApi }) {
   const [mdEdit, setMdEdit] = useState(null), [chat, setChat] = useState(() => !!LS.get("chat_" + server + "|" + path, false)), [dock, setDockS] = useState(() => LS.get("chatdock", false)), hiddenRef = useRef({});
-  const [cells, setCells] = useState(null), [dirty, setDirty] = useState(false), [err, setErr] = useState(""), [sel, setSel] = useState(null), [run, setRun] = useState({}), [aiOpen, setAiOpen] = useState(null);
-  const nbRef = useRef(null), cellsRef = useRef([]), dids = useRef({}), runAll = useRef(false), fx = useRef(null);
+  const [cells, setCells] = useState(null), [dirty, setDirty] = useState(false), [err, setErr] = useState(""), [sel, setSelS] = useState(null), [run, setRun] = useState({}), [aiOpen, setAiOpen] = useState(null);
+  // the selected cell, also in a ref: key handlers read it before the next render (a fast second Shift+Enter saw the old cell and ran it again)
+  const selR = useRef(null), setSel = (k) => { selR.current = k; setSelS(k); };
+  const nbRef = useRef(null), cellsRef = useRef([]), dids = useRef({}), runAll = useRef(false), fx = useRef(null), lastPut = useRef("");
   cellsRef.current = cells || [];
   const nbKernel = nbRef.current && ((nbRef.current.metadata || {}).kernelspec || {}).name;
   const kern = useKernel(server, path, nbKernel || "", post, api, !!cells);
@@ -315,7 +359,7 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   useEffect(() => () => { dirtyRef.current = false; }, []);
   useEffect(() => { if (!dirty) return; const b = (e) => { e.preventDefault(); e.returnValue = ""; }; addEventListener("beforeunload", b); return () => removeEventListener("beforeunload", b); }, [dirty]);
   const load = () => post("jupyter/file/get", { server, path }).then((r) => {
-    try { const nb = typeof r.content === "string" ? parseNotebook(r.content) : r.content; if (!nb || !Array.isArray(nb.cells)) throw new Error("not a notebook"); nbRef.current = nb; setCells(cellsOf(nb)); setDirty(false); setErr(""); }
+    try { const nb = typeof r.content === "string" ? parseNotebook(r.content) : r.content; if (!nb || !Array.isArray(nb.cells)) throw new Error("not a notebook"); nbRef.current = nb; lastPut.current = ""; setCells(cellsOf(nb)); setDirty(false); setErr(""); }
     catch (e) { setErr("Cannot read this notebook: " + e.message); }
   }).catch((e) => setErr(e.message));
   useEffect(() => { setCells(null); load(); }, [server, path]);
@@ -385,7 +429,12 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   const persist = async () => {
     const nb = nbRef.current, snap = cellsRef.current;
     if (kern.k.name && kern.specs.length) { const sp = kern.specs.find((x) => x.name === kern.k.name); if (sp) nb.metadata = { ...(nb.metadata || {}), kernelspec: { name: sp.name, display_name: sp.display, language: sp.language } }; }
-    await post("jupyter/file/put", { server, path, type: "notebook", content: JSON.parse(serializeNotebook(nb, snap)) });
+    // the body is built as text: the notebook JSON goes in as it is (Jupyter writes the file in its own format), no parse + stringify of every output
+    const content = notebookJson(nb, snap);
+    if (content !== lastPut.current) {
+      await post("jupyter/file/put", { __json: '{"server":' + JSON.stringify(server) + ',"path":' + JSON.stringify(path) + ',"type":"notebook","content":' + content + "}" });
+      lastPut.current = content;
+    }
     if (cellsRef.current === snap) setDirty(false);                      // edited while saving: stay dirty, the next round saves it
   };
   const save = guard(async () => { await persist(); toast("Saved " + path.split("/").pop()); });
@@ -473,14 +522,25 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   // focus a cell: EDIT = its editor (caret at the end), else the cell itself (command mode: arrows, Enter, Shift+Enter). The cell or its editor may
   // not exist yet (just inserted, a text cell switching to its editor, an off-screen cell the browser skipped): retried for a moment.
   // Scrolling is done here, in the notebook's scroller, after the cell is laid out: focus() scrolled to the skipped cell's placeholder size.
+  // The focus moves at once (inside the key handler) when the target exists: moving it a task later left the caret in the old cell for a moment,
+  // and a quick second Shift+Enter (or a busy page) then ran the old cell again while only the highlight moved on.
   const focusCell = (k, edit = true) => {
     const go = (n) => {
-      const el = document.getElementById("nbc-" + k), t = el && edit ? el.querySelector(".nb-src textarea") : null;
-      if (!el || (edit && !t)) { if (n < 12) setTimeout(() => go(n + 1), 25); else if (el) el.focus({ preventScroll: true }); return; }
-      if (t) { t.focus({ preventScroll: true }); t.selectionStart = t.selectionEnd = t.value.length; } else el.focus({ preventScroll: true });
-      requestAnimationFrame(() => scrollTo(el));
+      const el = document.getElementById("nbc-" + k), t = el && edit ? el.querySelector(".nb-src textarea") : null, tgt = t || (!edit || n >= 12 ? el : null);
+      if (!tgt) {                                                        // not there yet: the cell holds the focus meanwhile, never the cell we leave
+        const a = document.activeElement;
+        if (el) { if (a !== el && !el.contains(a)) el.focus({ preventScroll: true }); }
+        else if (a && a.closest && a.closest(".nb-cells")) a.blur();
+        if (n === 0) queueMicrotask(() => go(1));                         // after the render this change queued (Preact renders in a microtask)
+        else if (n < 12) setTimeout(() => go(n + 1), 25);
+        return;
+      }
+      const cw = el.parentElement;                                       // an off-screen cell is not rendered (content-visibility): make sure it can take the focus
+      if (cw) cw.style.contentVisibility = "visible";
+      tgt.focus({ preventScroll: true }); if (t) t.selectionStart = t.selectionEnd = t.value.length;
+      requestAnimationFrame(() => { if (cw) cw.style.contentVisibility = ""; scrollTo(el); });
     };
-    setTimeout(() => go(0), 0);
+    go(0);
   };
   const scrollTo = (el, center) => {
     const sc = el && el.closest(".nb-cells"); if (!sc) return;
@@ -491,6 +551,7 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
     sc.scrollTo({ top: Math.max(0, sc.scrollTop + r.top - v.top - off), behavior: center ? "smooth" : "auto" });
   };
   const select = (k) => { setSel(k); setMdEdit((m) => (m && m !== k ? null : m)); };
+  const focused = (k) => { if (selR.current !== k) select(k); };          // the focus entered a cell (its editor, a control): it is the selected one
   const editMd = (k) => { setSel(k); setMdEdit(k); focusCell(k, true); };
   // the folded headings that hide cell K (its ancestors: each heading before it with a lower level than every heading in between) are opened
   const unfoldTo = (k) => {
@@ -513,13 +574,13 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   };
   // keys on a selected cell outside its editor (command mode, like Jupyter): Enter edits, Shift+Enter / Ctrl+Enter run, arrows move, Esc in an editor comes here
   const cmdKey = (e) => {
-    const t = e.target; if (!sel || t.closest("textarea,input,select,[contenteditable=true],.nbj-ai,.nbc")) return;
-    const cs = cellsRef.current, i = cs.findIndex((x) => x.key === sel), c = cs[i]; if (!c) return;
+    const t = e.target, sk = selR.current; if (!sk || t.closest("textarea,input,select,[contenteditable=true],.nbj-ai,.nbc")) return;
+    const cs = cellsRef.current, i = cs.findIndex((x) => x.key === sk), c = cs[i]; if (!c) return;
     const onBtn = !!t.closest("button,a");
-    if (e.key === "Enter" && e.shiftKey) { e.preventDefault(); advance(sel, true); }
-    else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); if (c.type === "code") runCell(sel); }
+    if (e.key === "Enter" && e.shiftKey) { e.preventDefault(); advance(sk, true); }
+    else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); if (c.type === "code") runCell(sk); }
     else if (onBtn) return;
-    else if (e.key === "Enter") { e.preventDefault(); if (c.type === "markdown") editMd(sel); else focusCell(sel, true); }
+    else if (e.key === "Enter") { e.preventDefault(); if (c.type === "markdown") editMd(sk); else focusCell(sk, true); }
     else if ((e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "j" || e.key === "k") && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
       const by = e.key === "ArrowDown" || e.key === "j" ? 1 : -1, hid = hiddenRef.current; let j = i + by;
       while (j >= 0 && j < cs.length && hid[cs[j].key]) j += by;
@@ -567,7 +628,7 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   };
   const cellInfo = (k) => { const c = cellsRef.current.find((x) => x.key === k); return c ? { type: sqlOf(c) ? "SQL" : c.type === "markdown" ? "text" : c.type, head: (c.src.split("\n").find((l) => l.trim()) || "(empty)").trim().slice(0, 60) } : null; };
   const kstate = () => kName0() + " · " + ({ idle: "idle", busy: "busy", starting: "starting", dead: "offline" }[kern.k.state] || kern.k.state);
-  fx.current = { upd, insert, move, remove, retype, setSql, runCell, interrupt, setSel, select, editMd, setMdEdit, toggleFold, jumpTo, setAiOpen, setAi, openCtx, aiApply, ctxFor, wordsFor, key, kern, post,
+  fx.current = { upd, insert, move, remove, retype, setSql, runCell, interrupt, setSel, select, focused, editMd, setMdEdit, toggleFold, jumpTo, setAiOpen, setAi, openCtx, aiApply, ctxFor, wordsFor, key, kern, post,
     sel, idMap, keyOf, numOf, chatCtx, chatApply, cellInfo, kstate };
   const chatNb = useMemo(() => ({ ctx: (f) => fx.current.chatCtx(f), kid: () => fx.current.kern.live().kid || "", focusId: () => (fx.current.sel ? fx.current.idMap().get(fx.current.sel) || "" : ""),
     apply: (a) => fx.current.chatApply(a), numOf: (id) => fx.current.numOf(id), idOf: (k) => fx.current.idMap().get(k) || "", show: (id) => { const k = fx.current.keyOf(id); if (k) fx.current.jumpTo(k); },
@@ -705,7 +766,7 @@ function RemoteTerm({ server, name, post, api, active, gone }) {
   const note = (m) => { setHint(m); clearTimeout(hintT.current); hintT.current = setTimeout(() => setHint(""), 3000); };
   useEffect(() => { if (active && tr.current) setTimeout(() => tr.current && tr.current.focus(), 30); }, [active]);
   useEffect(() => {
-    let stop = false, t, ro;
+    let stop = false, t, ro, unsub = null;
     (async () => {
       try {
         const [{ Terminal }, { FitAddon }] = await loadXterm();
@@ -722,18 +783,19 @@ function RemoteTerm({ server, name, post, api, active, gone }) {
         const size = () => { try { if (!host.current || !host.current.offsetWidth) return; fit.fit(); post("jupyter/term/write", { server, name, rows: t.rows, cols: t.cols }).catch(() => {}); } catch (e) { /* hidden */ } };
         ro = new ResizeObserver(size); ro.observe(host.current); size();
         let after = 0, chid = 0, first = true;
-        while (!stop) {
-          const p = await api(`jupyter/poll?server=${enc(server)}&kind=t&id=${enc(name)}&after=${after}&wait=15`);
-          if (stop) break;
+        unsub = pollSub(api, { server, kind: "t", id: name }, (p) => {           // the page's shared long poll (see pollSub)
+          if (stop) return after;
+          if (p.error) { setDead(true); setMsg(p.error); unsub(); return after; }
           if (first) { setMsg(""); first = false; if (active) t.focus(); }
           if (chid && p.ch !== chid) after = 0;
           chid = p.ch;
           for (const ev of p.events) { after = ev.n; try { const m = JSON.parse(ev.d); if (m[0] === "stdout") t.write(m[1]); } catch (e) { /* not a terminal frame */ } }
-          if (p.closed) { t.write("\r\n[terminal closed]\r\n"); setDead(true); setMsg("This terminal has ended."); break; }
-        }
+          if (p.closed) { t.write("\r\n[terminal closed]\r\n"); setDead(true); setMsg("This terminal has ended."); unsub(); }
+          return after;
+        });
       } catch (e) { if (!stop) { setDead(true); setMsg(e.message); } }
     })();
-    return () => { stop = true; clearTimeout(hintT.current); if (ro) ro.disconnect(); if (wt.current) wt.current.dispose(); wt.current = null; if (t) t.dispose(); tr.current = null; };
+    return () => { stop = true; if (unsub) unsub(); clearTimeout(hintT.current); if (ro) ro.disconnect(); if (wt.current) wt.current.dispose(); wt.current = null; if (t) t.dispose(); tr.current = null; };
   }, [server, name]);
   const tool = (label, title, f) => html`<button type="button" class="btn sm ghost" title=${title} onMouseDown=${(e) => e.preventDefault()} onClick=${f}>${label}</button>`;
   return html`<div class="nbj-termw">${msg && html`<div class=${"row nbj-termh" + (dead ? " bad" : "")}>${dead ? Ic("alert", 13) : html`<i class="spin"></i>`}<span class="small grow">${msg}</span>${dead && html`<button class="btn sm" onClick=${gone}>Close tab</button>`}</div>`}

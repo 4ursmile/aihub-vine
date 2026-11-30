@@ -2609,6 +2609,30 @@ def jup_k_poll(h, q, b):
     return jupyter.poll(_jc(None, q), str(q.get("kind") or "k"), str(q.get("id") or ""), after, wait)
 
 
+def jup_mpoll(h, q, b):
+    """One long poll for every kernel and terminal of a page: {wait, subs: [{server, kind, id, after}]} -> {subs: [poll answer | {error}]}."""
+    try:
+        wait = min(20.0, max(0.0, float(b.get("wait") or 0)))
+    except (TypeError, ValueError):
+        wait = 0.0
+    subs, conns = [], {}
+    for x in (b.get("subs") or [])[:jupyter.MPOLL_MAX]:
+        if not isinstance(x, dict):
+            continue
+        sid = str(x.get("server") or "")
+        if sid not in conns:
+            try:
+                conns[sid] = jupyter.conn(BOX, sid)
+            except (jupyter.JError, ValueError) as e:
+                conns[sid] = str(e) or "unknown server"
+        try:
+            after = max(0, int(x.get("after") or 0))
+        except (TypeError, ValueError):
+            after = 0
+        subs.append((conns[sid], "t" if x.get("kind") == "t" else "k", str(x.get("id") or ""), after))
+    return {"subs": jupyter.mpoll(subs, wait)}
+
+
 def jup_k_op(h, q, b):
     op = str(b.get("op") or "")
     if op == "input":
@@ -3319,7 +3343,7 @@ ROUTES = {
     ("POST", "jupyter/normalize"): lambda h, q, b: jupyter.normalize_url(b.get("url"), str(b.get("kind") or "server")),
     ("POST", "sql/columns"): sql_columns, ("POST", "sql/import"): sql_import, ("POST", "sql/run"): sql_run, ("POST", "sql/cancel"): sql_cancel, ("POST", "sql/ai/context"): sql_ai_context, ("POST", "sql/ai/query"): sql_ai_query, ("POST", "sql/ask"): sql_ask, ("POST", "sql/sample"): sql_sample, ("GET", "sql/drivers"): sql_drivers,
     ("GET", "jupyter/servers"): _jx(jup_servers), ("POST", "jupyter/save"): _jx(jup_save), ("POST", "jupyter/delete"): _jx(jup_delete), ("POST", "jupyter/test"): _jx(jup_test), ("POST", "jupyter/local"): _jx(jup_local),
-    ("POST", "jupyter/ls"): _jx(jup_ls), ("POST", "jupyter/file/get"): _jx(jup_file_get), ("POST", "jupyter/file/put"): _jx(jup_file_put), ("POST", "jupyter/file/new"): _jx(jup_file_new),
+    ("POST", "jupyter/ls"): _jx(jup_ls), ("POST", "jupyter/file/get"): _jx(jup_file_get), ("POST", "jupyter/file/put"): _jx(jup_file_put), ("POST", "jupyter/mpoll"): _jx(jup_mpoll), ("POST", "jupyter/file/new"): _jx(jup_file_new),
     ("POST", "jupyter/file/rename"): _jx(jup_file_rename), ("POST", "jupyter/file/delete"): _jx(jup_file_delete), ("POST", "jupyter/file/copy"): _jx(jup_file_copy), ("POST", "jupyter/kernelspecs"): _jx(jup_kernelspecs),
     ("POST", "jupyter/session"): _jx(jup_session), ("POST", "jupyter/session/end"): _jx(jup_session_end), ("POST", "jupyter/kernel/execute"): _jx(jup_k_execute), ("POST", "jupyter/kernel/complete"): _jx(jup_k_complete), ("POST", "jupyter/kernel/inspect"): _jx(jup_k_inspect), ("GET", "jupyter/poll"): _jx(jup_k_poll),
     ("POST", "jupyter/kernel/op"): _jx(jup_k_op), ("POST", "code/complete"): code_complete, ("POST", "jupyter/frame"): _jx(jup_frame), ("POST", "jupyter/term/new"): _jx(jup_term_new), ("POST", "jupyter/root"): _jx(jup_root), ("POST", "jupyter/chat"): _jx(jup_chat), ("POST", "jupyter/term/write"): _jx(jup_term_write), ("POST", "jupyter/term/close"): _jx(jup_term_close),

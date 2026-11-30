@@ -35,6 +35,13 @@ MAX_FRAME_B64 = 8 * 1024 * 1024
 _lock = threading.Lock()
 LOCAL = {}                                         # server id -> {p, port, token}
 CH = {}                                            # (server id, "k"|"t", kernel id / terminal name) -> Channel
+# woken on every new item or close of any channel: one long poll waits on many channels (mpoll). Lock order: _ANY, then a channel's cv
+_ANY = threading.Condition()
+
+
+def _ping_any():
+    with _ANY:
+        _ANY.notify_all()
 SETTINGS = {"suggest": {"on": True, "model": "haiku", "delay": 900}, "write": {"model": ""}, "fix": {"model": ""}, "chat": {"model": ""}}
 
 
@@ -572,11 +579,13 @@ class Channel:
                     while self.size > MAX_BUF and len(self.items) > 1:
                         self.size -= self.items.pop(0)[2]
                     self.cv.notify_all()
+                _ping_any()                                         # after the cv is released (lock order)
         except (OSError, ValueError):
             pass
         with self.cv:
             self.closed = True
             self.cv.notify_all()
+        _ping_any()
 
     def send(self, text):
         self.ws.send(text)
@@ -592,6 +601,10 @@ class Channel:
                     break
                 self.cv.wait(left)
             return [(s, v) for s, v, _ in self.items if s > after], self.seq, self.closed
+
+    def ready(self, after):
+        with self.cv:
+            return self.closed or bool(self.items and self.items[-1][0] > after)
 
     def close(self):
         self.ws.close()
@@ -851,12 +864,41 @@ def reply_input(c, kid, value):
     ch.send(_msg(ch.session, "input_reply", {"value": value})[1])
 
 
-def poll(c, kind, ident, after, wait):
-    ch = channel(c, kind, ident)
-    items, last, closed = ch.read(after, wait)
+def _batch(ch, items, last, closed):
     # "ch" names this connection so the page restarts its cursor on a new one. Not id(ch): CPython reuses the address of a
     # dropped channel, the page then keeps its old `after` and skips every event of the new connection (all output lost).
     return {"events": [dict(v, n=s) if isinstance(v, dict) else {"n": s, "d": v} for s, v in items], "next": last, "closed": closed, "ch": ch.session}
+
+
+def poll(c, kind, ident, after, wait):
+    ch = channel(c, kind, ident)
+    return _batch(ch, *ch.read(after, wait))
+
+
+MPOLL_MAX = 64
+
+
+def mpoll(subs, wait):
+    """Many channels in one long poll. SUBS = [(conn or an error text, kind, ident, after)] -> one poll() answer per sub ({"error"} for a
+    channel that cannot open), as soon as any of them has news or WAIT seconds passed. A page with several notebooks and terminals then
+    holds one connection: browsers open at most 6 to a host, and a long poll each starved every other request (saves, runs, the chat)."""
+    chans = []
+    for c, kind, ident, after in subs[:MPOLL_MAX]:
+        if isinstance(c, str):
+            chans.append((None, after, c))
+            continue
+        try:
+            chans.append((channel(c, kind, ident), after, ""))
+        except JError as e:
+            chans.append((None, after, str(e)))
+    end = time.time() + max(0.0, wait)
+    with _ANY:
+        while not any(err or ch.ready(after) for ch, after, err in chans):
+            left = end - time.time()
+            if left <= 0:
+                break
+            _ANY.wait(left)
+    return [{"error": err} if err else _batch(ch, *ch.read(after, 0)) for ch, after, err in chans]
 
 
 def term_new(c, cwd=""):

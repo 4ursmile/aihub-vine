@@ -69,7 +69,7 @@ function HubNote({ text }) {
 }
 
 async function api(path, { method = "GET", body, signal } = {}) {
-  const r = await fetch("/api/" + path, { method, signal, headers: method === "GET" ? {} : { "Content-Type": "application/json", "X-AIHub-UI": "1" }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const r = await fetch("/api/" + path, { method, signal, headers: method === "GET" ? {} : { "Content-Type": "application/json", "X-AIHub-UI": "1" }, body: body === undefined ? undefined : body && typeof body.__json === "string" ? body.__json : JSON.stringify(body) });   // {__json}: a body already serialised (a big notebook)
   const d = await r.json().catch(() => ({}));
   if (r.status === 401 && d.login) { location.href = d.login + "?next=" + encodeURIComponent(location.pathname + location.search + location.hash); }   // AI Suite: the sign-in ended
   if (!r.ok) { const er = new Error(d.error || r.statusText); er.status = r.status; throw er; }

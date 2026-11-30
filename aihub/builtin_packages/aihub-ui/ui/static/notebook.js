@@ -22,16 +22,27 @@ export function parseNotebook(text) {
   return nb;
 }
 // -> the file text for NB with CELLS ({type, src, raw}): each cell keeps the fields it had (outputs, metadata, attachments, id)
+export const nbMinor = (nb) => (nb.nbformat === 4 ? nb.nbformat_minor || 0 : 5);
+// one cell ({type, src, raw}) as nbformat; IDS: the notebook's minor version has cell ids (4.5+)
+export function cellOut(c, ids) {
+  const base = { ...(c.raw || {}) }; base.cell_type = c.type; base.source = toSrc(c.src); base.metadata = base.metadata || {};
+  if (ids && !base.id) base.id = c.key;
+  if (c.type === "code") { base.outputs = c.outputs || []; base.execution_count = c.cleared ? null : base.execution_count ?? null; }
+  else { delete base.outputs; delete base.execution_count; }
+  return base;
+}
 export function serializeNotebook(nb, cells) {
-  const minor = nb.nbformat === 4 ? nb.nbformat_minor || 0 : 5, ids = minor >= 5;
-  const out = { ...nb, nbformat: 4, nbformat_minor: minor, cells: cells.map((c) => {
-    const base = { ...(c.raw || {}) }; base.cell_type = c.type; base.source = toSrc(c.src); base.metadata = base.metadata || {};
-    if (ids && !base.id) base.id = c.key;
-    if (c.type === "code") { base.outputs = c.outputs || []; base.execution_count = c.cleared ? null : base.execution_count ?? null; }
-    else { delete base.outputs; delete base.execution_count; }
-    return base;
-  }) };
+  const minor = nbMinor(nb), ids = minor >= 5;
+  const out = { ...nb, nbformat: 4, nbformat_minor: minor, cells: cells.map((c) => cellOut(c, ids)) };
   return JSON.stringify(out, null, 1) + "\n";
+}
+// the same notebook as compact JSON, from one cached string per cell. Cells are immutable (an edit makes a new object), so a save
+// serialises only the cells that changed, not every output and image again
+const cellJson = new WeakMap(), CELLS_AT = "\u0001aihub-cells\u0001";
+export function notebookJson(nb, cells) {
+  const minor = nbMinor(nb), ids = minor >= 5;
+  const parts = cells.map((c) => { let v = cellJson.get(c); if (!v || v.ids !== ids) { v = { ids, s: JSON.stringify(cellOut(c, ids)) }; cellJson.set(c, v); } return v.s; });
+  return JSON.stringify({ ...nb, nbformat: 4, nbformat_minor: minor, cells: CELLS_AT }).replace(JSON.stringify(CELLS_AT), () => "[" + parts.join(",") + "]");
 }
 export const cellsOf = (nb) => nb.cells.map((c) => ({ key: c.id || newId(), type: c.cell_type === "markdown" || c.cell_type === "raw" ? c.cell_type : "code", src: joinSrc(c.source), outputs: c.outputs || [], raw: c }));
 

@@ -244,6 +244,33 @@ class JupyterTest(unittest.TestCase):
         self.assertNotEqual(jupyter.poll(c, "k", "kpoll", 0, 0)["ch"], first)
         jupyter.drop_channel(c, "k", "kpoll")
 
+    def test_mpoll_one_request_waits_on_many_channels(self):
+        # one long poll for every kernel and terminal of the page: a long poll each used up the browser's 6 connections to the UI
+        import time
+        c = jupyter.conn(self.box, "Lab")
+        a, b = jupyter.poll(c, "k", "kmA", 0, 0), jupyter.poll(c, "k", "kmB", 0, 0)
+        t0 = time.time()
+        quiet = jupyter.mpoll([(c, "k", "kmA", a["next"]), (c, "k", "kmB", b["next"])], 0.3)
+        self.assertGreaterEqual(time.time() - t0, 0.25)                      # nothing new: it waited
+        self.assertEqual([x["events"] for x in quiet], [[], []])
+        got = {}
+        th = threading.Thread(target=lambda: got.update(r=jupyter.mpoll([(c, "k", "kmA", a["next"]), (c, "k", "kmB", b["next"])], 10)))
+        th.start()
+        time.sleep(0.2)
+        mid = jupyter.execute(c, "kmB", "print(1)")
+        th.join(5)
+        self.assertFalse(th.is_alive())                                      # woken by kmB's output, not by the 10 s timeout
+        ra, rb = got["r"]
+        self.assertEqual(ra["events"], [])
+        self.assertTrue(rb["events"] and all(e["n"] > b["next"] for e in rb["events"]))
+        self.assertIn(mid, [e.get("p") for e in rb["events"]])
+        self.assertEqual(rb["ch"], jupyter.poll(c, "k", "kmB", 0, 0)["ch"])
+        bad = jupyter.mpoll([("no such server", "k", "x", 0), (c, "k", "kmA", a["next"])], 10)    # an error answers at once, per channel
+        self.assertEqual(bad[0], {"error": "no such server"})
+        self.assertEqual(bad[1]["events"], [])
+        for k in ("kmA", "kmB"):
+            jupyter.drop_channel(c, "k", k)
+
     def test_run_notebook(self):
         r = jupyter.run_notebook(self.box, "Lab", "n.ipynb", params={"n": 7}, timeout=30, save_as="out.ipynb")
         self.assertFalse(r["ok"])
