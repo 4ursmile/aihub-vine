@@ -13,6 +13,7 @@ import { useHl, colorize, esc, langOf } from "./code.js";
 import { CodeBox, IDENT, KW } from "./codebox.js";
 import { sqlComplete, sqlSignature, SQL_WORDS } from "./sqlintel.js";
 import { loadXterm, wireTerm, termSuggestOn, setTermSuggest, termTheme } from "./term.js";
+import { NbChat } from "./nbchat.js";
 
 const LS = { get(k, d) { try { const v = localStorage.getItem("nbj_" + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem("nbj_" + k, JSON.stringify(v)); } catch (e) { /* private mode */ } } };
 const enc = encodeURIComponent, sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -50,6 +51,18 @@ function OutBox({ scroll, running, children }) {
   useEffect(() => { const el = r.current; if (el && scroll && running && stick.current) el.scrollTop = el.scrollHeight; });
   return html`<div ref=${r} class=${"nb-outs " + (scroll ? "scroll" : "full")} onScroll=${(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24; }}>${children}</div>`;
 }
+// collapsible headings: a text cell that starts with a heading folds every cell after it up to the next heading of the same or a higher level.
+// Kept in the metadata JupyterLab (jp-MarkdownHeadingCollapsed) and the classic notebook (heading_collapsed) use
+const headCache = new Map();
+const headOf = (c) => {                                                     // level of the cell's first heading line (0 = none), outside code fences
+  if (c.type !== "markdown") return 0;
+  let v = headCache.get(c.src); if (v != null) return v;
+  v = 0; let fence = false;
+  for (const l of c.src.split("\n")) { if (/^\s*(```|~~~)/.test(l)) fence = !fence; else if (!fence) { const m = /^(#{1,6})\s+\S/.exec(l); if (m) { v = m[1].length; break; } } }
+  if (headCache.size > 3000) headCache.clear(); headCache.set(c.src, v); return v;
+};
+const foldedOf = (c) => { const m = metaOf(c); return !!(m["jp-MarkdownHeadingCollapsed"] || m.heading_collapsed); };
+const withFolded = (c, on) => withMeta(c, (m) => { if (on) { m["jp-MarkdownHeadingCollapsed"] = true; m.heading_collapsed = true; } else { delete m["jp-MarkdownHeadingCollapsed"]; delete m.heading_collapsed; } return m; });
 const withSql = (c, sql) => { const raw = { ...(c.raw || {}) }, md = { ...(raw.metadata || {}) }, ai = { ...(md.aihub || {}) }; if (sql) ai.sql = sql; else delete ai.sql; if (Object.keys(ai).length) md.aihub = ai; else delete md.aihub; raw.metadata = md; return raw; };
 
 // kernel output event -> the cell's nbformat outputs (same rules as the server's Fold)
@@ -104,6 +117,7 @@ function AiSettings({ settings, models, post, setSettings }) {
     ${row("suggest", "zap", "Code suggestions", "Grey ghost text while you type at the end of a cell. Tab accepts, Esc dismisses. A small fast model works best.", html`<div class="row" style="gap:8px"><label class="mute small">after <select value=${settings.suggest.delay} onChange=${(e) => set("suggest", { delay: +e.target.value })} aria-label="Delay">${[500, 900, 1500, 2500].map((n) => html`<option value=${n}>${n / 1000} s</option>`)}</select></label><${Switch} on=${settings.suggest.on} onChange=${(v) => set("suggest", { on: v })} label="Code suggestions"/></div>`)}
     ${row("write", "sparkles", "Write code", "Ask AI on a cell: describe what you want, it writes the cell using the earlier cells (and, for SQL cells, your database schema).")}
     ${row("fix", "bolt", "Fix errors", "Fix with AI on a failed cell: sends the code and the traceback; you review the fix before it replaces anything.")}
+    ${row("chat", "chat", "Notebook chat", "The chat window of a notebook: sees every cell and the live variables, writes and runs cells (Auto) or proposes them (Ask).")}
     <p class="mute small" style="margin:6px 2px 0">Models come from your Claude settings, the same list as the chat model picker. Default = your Claude default.</p></div>`;
 }
 
@@ -244,13 +258,16 @@ function Elapsed() {
   return n < 60 ? n + "s" : Math.floor(n / 60) + "m" + String(n % 60).padStart(2, "0");
 }
 const CELL_TYPE = (x) => (sqlOf(x) ? "sql" : x.type);
-const Cell = memo(function Cell({ c, i, last, sel, rs, aiOpen, marks, lang, kOk, sugg, conns, fx }) {
+const Cell = memo(function Cell({ c, i, last, sel, edit, fold, rs, aiOpen, marks, lang, kOk, sugg, conns, fx }) {
   const running = rs === "run", waiting = rs === "wait";
   const F = () => fx.current, sql = sqlOf(c), failed = !!errText(c), ec = c.raw && c.raw.execution_count, out = hasOut(c);
   const connId = sql ? (conns.find((q) => q.name === sql.conn) || {}).id || "" : "";
   const adder = html`<div class="nb-add"><button type="button" onClick=${() => F().insert(i + 1, "code", true)}>${Ic("plus", 12)} Code</button><button type="button" onClick=${() => F().insert(i + 1, "markdown")}>${Ic("plus", 12)} Text</button><button type="button" onClick=${() => F().insert(i + 1, "sql", true)}>${Ic("plus", 12)} SQL</button></div>`;
-  return html`<div class="nb-cw"><div id=${"nbc-" + c.key} class=${"nb-cell " + c.type + (sql ? " sql" : "") + (sel ? " sel" : "") + (running ? " run" : waiting ? " wait" : "") + (c.stale ? " stale" : "")} onPointerDown=${() => F().setSel(c.key)} onContextMenu=${(e) => F().openCtx(c, e)}>
-    <div class="nb-gut">${c.type === "code" ? html`<button class=${"nbj-run" + (running ? " busy" : waiting ? " wait" : "")} title=${running ? "Running: click to interrupt" : waiting ? "Waiting for the cell before it: click to stop the run" : "Run cell (Shift+Enter)"} aria-label=${running ? "Interrupt the kernel" : waiting ? "Waiting, stop the run" : "Run cell"} onClick=${(e) => { e.stopPropagation(); if (running || waiting) F().interrupt(); else F().runCell(c.key); }}>${running ? html`<i class="nbj-ring" aria-hidden="true"></i>${Ic("stop", 9)}` : waiting ? html`<span class="nbj-wait" aria-hidden="true">${Ic("clock", 14)}</span>` : Ic("play", 12)}</button><span class="mono nbj-n">${running ? html`<${Elapsed} key=${"r" + c.key}/>` : waiting ? "" : sql ? "sql" : ec ? "[" + ec + "]" : "[ ]"}</span>` : ""}</div>
+  // fold: "" (not a heading), "o" (open heading), "c:N:R" (collapsed: N cells hidden, R of them running)
+  const [fN, fR] = fold && fold[0] === "c" ? fold.slice(2).split(":").map(Number) : [0, 0], folded = fold && fold[0] === "c";
+  const mdView = c.type === "markdown" && !(sel && (edit || !c.src.trim()));
+  return html`<div class="nb-cw"><div id=${"nbc-" + c.key} tabindex="-1" class=${"nb-cell " + c.type + (sql ? " sql" : "") + (sel ? " sel" : "") + (running ? " run" : waiting ? " wait" : "") + (c.stale ? " stale" : "") + (folded ? " folded" : "")} onPointerDown=${() => F().select(c.key)} onContextMenu=${(e) => F().openCtx(c, e)}>
+    <div class="nb-gut">${fold ? html`<button class=${"nbj-fold" + (folded ? "" : " o")} title=${folded ? "Expand this section" : "Collapse this section"} aria-label=${folded ? "Expand section" : "Collapse section"} aria-expanded=${!folded} onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => { e.stopPropagation(); F().toggleFold(c.key); }}>${Ic("right", 13)}</button>` : ""}${c.type === "code" ? html`<button class=${"nbj-run" + (running ? " busy" : waiting ? " wait" : "")} title=${running ? "Running: click to interrupt" : waiting ? "Waiting for the cell before it: click to stop the run" : "Run cell (Shift+Enter)"} aria-label=${running ? "Interrupt the kernel" : waiting ? "Waiting, stop the run" : "Run cell"} onClick=${(e) => { e.stopPropagation(); if (running || waiting) F().interrupt(); else F().runCell(c.key); }}>${running ? html`<i class="nbj-ring" aria-hidden="true"></i>${Ic("stop", 9)}` : waiting ? html`<span class="nbj-wait" aria-hidden="true">${Ic("clock", 14)}</span>` : Ic("play", 12)}</button><span class="mono nbj-n">${running ? html`<${Elapsed} key=${"r" + c.key}/>` : waiting ? "" : sql ? "sql" : ec ? "[" + ec + "]" : "[ ]"}</span>` : ""}</div>
     <div class="nb-body">
       <div class="nb-tools">
         <select aria-label="Cell type" value=${CELL_TYPE(c)} onChange=${(e) => F().retype(c.key, e.target.value)}><option value="code">Code</option><option value="sql">SQL</option><option value="markdown">Text</option><option value="raw">Raw</option></select>
@@ -262,13 +279,14 @@ const Cell = memo(function Cell({ c, i, last, sel, rs, aiOpen, marks, lang, kOk,
         <label class="mute small">into <input class="nbj-var" placeholder="no variable" value=${sql.var || ""} onInput=${(e) => F().setSql(c.key, { var: e.target.value.replace(/[^A-Za-z0-9_]/g, "") })} aria-label="Python variable"/></label>
         <label class="mute small">rows <select value=${sql.limit || 10000} onChange=${(e) => F().setSql(c.key, { limit: +e.target.value })}>${[100, 1000, 10000, 50000, 200000].map((n) => html`<option value=${n}>${n.toLocaleString()}</option>`)}</select></label>
         ${!conns.length && html`<span class="mute small">Add a database in Data Studio first.</span>`}</div>`}
-      ${c.type === "markdown" && !sel ? html`<div class="nb-md" title="Click to edit" onClick=${() => F().setSel(c.key)}>${c.src.trim() ? html`<${Md} text=${c.src}/>` : html`<span class="mute small">Empty text cell. Click to write.</span>`}</div>`
+      ${mdView ? html`<div class="nb-md" title="Click to edit (Enter on a selected cell)" onClick=${() => F().editMd(c.key)}>${c.src.trim() ? html`<${Md} text=${c.src}/>` : html`<span class="mute small">Empty text cell. Click to write.</span>`}</div>`
         : html`<${CodeBox} value=${c.src} lang=${sql ? "sql" : c.type === "code" ? lang : c.type === "markdown" ? "markdown" : ""} autofocus=${sel && !c.src}
-            onChange=${(v) => F().upd(c.key, { src: v })} onKey=${(e) => F().key(c.key, e)} delay=${c.type === "code" && !sql ? sugg : 0}
+            onChange=${(v) => { F().upd(c.key, { src: v }); if (c.type === "markdown" && !edit) F().setMdEdit(c.key); }} onKey=${(e) => F().key(c.key, e)} delay=${c.type === "code" && !sql ? sugg : 0}
             intel=${c.type === "code"} marks=${marks} onAi=${(s2, m) => F().setAi({ s: s2, m: m || "" })} words=${sql ? SQL_WORDS : F().wordsFor(c.key)}
             complete=${sql ? sqlComplete(F().post, connId) : kOk ? (code, pos) => F().kern.complete(code, pos) : null}
             signature=${c.type !== "code" ? null : sql ? sqlSignature : kOk ? (code, pos) => F().kern.signature(code, pos) : null}
             suggest=${(prefix, suffix) => F().post("jupyter/ai/suggest", { prefix, suffix, lang, cells: F().ctxFor(c.key)(), ...F().kern.live() }).then((r) => r.text || "")}/>`}
+      ${folded && html`<button class="nbj-folded" title="Expand this section" onClick=${() => F().toggleFold(c.key)}>${Ic("right", 11)} ${fN} cell${fN === 1 ? "" : "s"} hidden${fR ? html` · <span class="nbj-frun"><i class="nbj-kdot run"></i>${fR} running</span>` : ""}</button>`}
       ${aiOpen && html`<${AiBar} c=${c} sql=${sql ? { ...sql, conn: connId || sql.conn } : null} conns=${conns} post=${F().post} ctx=${F().ctxFor(c.key)} lang=${lang} apply=${F().aiApply(c, i)} close=${() => F().setAiOpen(null)} failed=${failed}/>`}
       ${out && hiddenOf(c) && html`<button class="nbj-ohid" title="Show this cell's output" onClick=${() => F().upd(c.key, (x) => ({ raw: withHidden(x, false) }))}>${Ic("eye", 12)} Output hidden${c.outputs.length > 1 ? " (" + c.outputs.length + ")" : ""}. Show</button>`}
       ${out && !hiddenOf(c) && html`<div class="nbj-ow">
@@ -286,7 +304,8 @@ const toPy = (cells) => cells.map((c) => { const q = (s) => s.split("\n").map((l
 export const saveBlob = (blob, name) => { const url = URL.createObjectURL(blob), a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000); };
 
 // ---------- the notebook
-function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, onExpose, onOutline, onFileMenu, jump }) {
+function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, onExpose, onOutline, onFileMenu, onRunState, regApi }) {
+  const [mdEdit, setMdEdit] = useState(null), [chat, setChat] = useState(() => !!LS.get("chat_" + server + "|" + path, false)), [dock, setDockS] = useState(() => LS.get("chatdock", false)), hiddenRef = useRef({});
   const [cells, setCells] = useState(null), [dirty, setDirty] = useState(false), [err, setErr] = useState(""), [sel, setSel] = useState(null), [run, setRun] = useState({}), [aiOpen, setAiOpen] = useState(null);
   const nbRef = useRef(null), cellsRef = useRef([]), dids = useRef({}), runAll = useRef(false), fx = useRef(null);
   cellsRef.current = cells || [];
@@ -303,7 +322,7 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   const spec = kern.specs.find((s) => s.name === kern.k.name), lang = ((spec && spec.language) || "python").toLowerCase();
   const upd = (key, f) => { setDirty(true); setCells((cs) => cs.map((c) => (c.key === key ? { ...c, ...(typeof f === "function" ? f(c) : f) } : c))); };
   const newSql = (x) => withSql(x, { conn: (conns[0] || {}).name || "", var: "df", limit: 10000 });
-  const insert = (at, type, focus, extra = {}) => { const c = { key: uid(), type: type === "sql" ? "code" : type, src: "", outputs: [], raw: null, ...extra }; if (type === "sql") c.raw = newSql(c); setDirty(true); setCells((cs) => [...cs.slice(0, at), c, ...cs.slice(at)]); setSel(c.key); if (focus) focusCell(c.key); return c; };
+  const insert = (at, type, focus, extra = {}) => { const c = { key: uid(), type: type === "sql" ? "code" : type, src: "", outputs: [], raw: null, ...extra }; if (type === "sql") c.raw = newSql(c); setDirty(true); setCells((cs) => [...cs.slice(0, at), c, ...cs.slice(at)]); setSel(c.key); setMdEdit(type === "markdown" && !c.src ? c.key : null); if (focus) focusCell(c.key); return c; };
   const move = (i, by) => { setDirty(true); setCells((cs) => { const j = i + by; if (j < 0 || j >= cs.length) return cs; const n = [...cs]; [n[i], n[j]] = [n[j], n[i]]; return n; }); };
   const remove = (key) => { setDirty(true); setCells((cs) => cs.filter((c) => c.key !== key)); };
   const retype = (key, t) => upd(key, (x) => (t === "sql" ? { type: "code", raw: sqlOf(x) ? x.raw : newSql(x) } : { type: t, raw: sqlOf(x) ? withSql(x, null) : x.raw }));
@@ -394,6 +413,7 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
       ["Insert code cell below", "plus", "", false, () => insert(i + 1, "code", true)],
       ["Insert text cell below", "note", "", false, () => insert(i + 1, "markdown")],
       ["Ask AI about this cell", "sparkles", "", false, () => setAiOpen(c.key)],
+      ["Discuss in the notebook chat", "chat", "", false, () => openChat(true)],
       ["Copy cell source", "copy", "", !c.src, () => navigator.clipboard.writeText(c.src).then(() => toast("Copied"), () => toast("Could not copy"))],
       "-",
       c.type !== "code" || sqlOf(c) ? ["Convert to code", "code", "", false, () => retype(c.key, "code")] : ["Convert to text", "note", "", false, () => retype(c.key, "markdown")],
@@ -411,18 +431,31 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
     const out = []; for (const c of cells) { re.lastIndex = 0; let m; while ((m = re.exec(c.src)) && out.length < 3000) { if (!m[0]) { re.lastIndex++; continue; } out.push({ key: c.key, start: m.index, end: m.index + m[0].length, text: m[0] }); } }
     return out;
   }, [fnd && fnd.q, fnd && fnd.cs, fnd && fnd.rx, cells]);
-  const goto = (i) => { if (!matches.length) return; const n = (i + matches.length) % matches.length; setFnd((f) => ({ ...f, i: n })); const m = matches[n]; setSel(m.key); requestAnimationFrame(() => { const el = document.getElementById("nbc-" + m.key); if (el) el.scrollIntoView({ block: "center", behavior: "smooth" }); }); };
+  const goto = (i) => { if (!matches.length) return; const n = (i + matches.length) % matches.length; setFnd((f) => ({ ...f, i: n })); const m = matches[n]; unfoldTo(m.key); setSel(m.key); requestAnimationFrame(() => { const el = document.getElementById("nbc-" + m.key); if (el) el.scrollIntoView({ block: "center", behavior: "smooth" }); }); };
   useEffect(() => { if (fnd && matches.length) goto(Math.min(fnd.i || 0, matches.length - 1)); }, [fnd && fnd.q, fnd && fnd.cs, fnd && fnd.rx]);
   const replaceOne = () => { const m = matches[fnd.i]; if (!m) return; const re = findRe(false), to = fnd.rx && re ? m.text.replace(re, fnd.r) : fnd.r; upd(m.key, (x) => ({ src: x.src.slice(0, m.start) + to + x.src.slice(m.end) })); };
   const replaceAll = () => { const re = findRe(); if (!re || !matches.length) return; const keys = new Set(matches.map((m) => m.key)); setDirty(true); setCells((cs) => cs.map((c) => (keys.has(c.key) ? { ...c, src: c.src.replace(re, fnd.rx ? fnd.r : () => fnd.r) } : c))); toast(matches.length + " replaced"); };
   const marksOf = (k) => (fnd && matches.length ? matches.filter((m) => m.key === k).map((m) => [m.start, m.end, m === matches[fnd.i]]) : null);
   useEffect(() => {                                                      // the headings for the Contents panel: after a pause in typing, not on every key
     if (!onOutline || !cells) return;
-    const t = setTimeout(() => onOutline(path, cells.flatMap((c) => (c.type === "markdown" ? c.src.split("\n").filter(((fence) => (l) => { if (/^\s*(```|~~~)/.test(l)) fence = !fence; return !fence && /^#{1,6}\s+\S/.test(l); })(false)).map((l) => ({ key: c.key, level: /^#+/.exec(l)[0].length, text: l.replace(/^#+\s+/, "").replace(/[*_`]/g, "").trim() })) : []))), 300);
+    const t = setTimeout(() => {                                         // each heading with the cells of its section (sub-sections included): run and error marks
+      const items = [], stack = [];
+      for (const c of cells) {
+        if (c.type === "markdown") {
+          const hs = c.src.split("\n").filter(((fence) => (l) => { if (/^\s*(```|~~~)/.test(l)) fence = !fence; return !fence && /^#{1,6}\s+\S/.test(l); })(false));
+          hs.forEach((l, j) => { const level = /^#+/.exec(l)[0].length; while (stack.length && stack[stack.length - 1].level >= level) stack.pop();
+            const it = { key: c.key, level, text: l.replace(/^#+\s+/, "").replace(/[*_`]/g, "").trim(), keys: [], bad: false, fold: j === 0 ? (foldedOf(c) ? "c" : "o") : "" }; items.push(it); stack.push(it); });
+        }
+        const bad = c.type === "code" && !!errText(c);
+        for (const it of stack) { it.keys.push(c.key); if (bad) it.bad = true; }
+      }
+      onOutline(path, items);
+    }, 300);
     return () => clearTimeout(t);
   }, [cells]);
   const addAfter = (t) => { const cs = cellsRef.current, i = cs.findIndex((c) => c.key === sel), at = i < 0 ? cs.length : i + 1; const c = insert(at, t === "ai" ? "code" : t, t === "code" || t === "sql"); if (t === "ai") setAiOpen(c.key); };
-  useEffect(() => { if (!jump || jump.path !== path) return; requestAnimationFrame(() => { const el = document.getElementById("nbc-" + jump.key); if (el) el.scrollIntoView({ block: "start", behavior: "smooth" }); }); }, [jump]);
+  useEffect(() => { onRunState && onRunState(path, run, sel); }, [run, sel]);
+  useEffect(() => { if (!regApi) return; regApi(path, { jumpTo: (k) => fx.current && fx.current.jumpTo(k), toggleFold: (k) => fx.current && fx.current.toggleFold(k) }); return () => regApi(path, null); }, [path]);
   const saving = useRef(false), [auto, setAuto] = useState(() => LS.get("auto", true)), [busySave, setBusySave] = useState(false), [saveErr, setSaveErr] = useState("");
   const persistRef = useRef(persist); persistRef.current = persist;
   const flush = async () => { if (saving.current) return; saving.current = true; setBusySave(true); try { await persistRef.current(); setSaveErr(""); } catch (e) { setSaveErr(e.message); } saving.current = false; setBusySave(false); };
@@ -437,21 +470,123 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
     if (mode === "replace") upd(c.key, (x) => ({ src: prop.code, raw: sqlOf(x) && prop.conn ? withSql(x, { ...sqlOf(x), conn: (conns.find((q) => q.id === prop.conn) || {}).name || sqlOf(x).conn }) : x.raw }));
     else insert(i + 1, sqlOf(c) ? "sql" : "code", false, { src: prop.code });
   };
-  const focusCell = (k) => setTimeout(() => { const t = document.querySelector("#nbc-" + k + " textarea"); if (t) { t.focus(); t.selectionStart = t.selectionEnd = t.value.length; } const el = document.getElementById("nbc-" + k); if (el) el.scrollIntoView({ block: "nearest" }); }, 40);
+  // focus a cell: EDIT = its editor (caret at the end), else the cell itself (command mode: arrows, Enter, Shift+Enter). The cell or its editor may
+  // not exist yet (just inserted, a text cell switching to its editor, an off-screen cell the browser skipped): retried for a moment.
+  // Scrolling is done here, in the notebook's scroller, after the cell is laid out: focus() scrolled to the skipped cell's placeholder size.
+  const focusCell = (k, edit = true) => {
+    const go = (n) => {
+      const el = document.getElementById("nbc-" + k), t = el && edit ? el.querySelector(".nb-src textarea") : null;
+      if (!el || (edit && !t)) { if (n < 12) setTimeout(() => go(n + 1), 25); else if (el) el.focus({ preventScroll: true }); return; }
+      if (t) { t.focus({ preventScroll: true }); t.selectionStart = t.selectionEnd = t.value.length; } else el.focus({ preventScroll: true });
+      requestAnimationFrame(() => scrollTo(el));
+    };
+    setTimeout(() => go(0), 0);
+  };
+  const scrollTo = (el, center) => {
+    const sc = el && el.closest(".nb-cells"); if (!sc) return;
+    const r = el.getBoundingClientRect(), v = sc.getBoundingClientRect();
+    if (!center && r.top >= v.top + 4 && r.bottom <= v.bottom - 4) return;
+    if (!center && r.top >= v.top && r.top < v.bottom - 60 && r.height > v.height) return;                // a tall cell whose top is in view
+    const off = center ? Math.max(16, (v.height - r.height) / 2) : r.height > v.height * 0.7 ? 16 : Math.round(v.height * 0.25);
+    sc.scrollTo({ top: Math.max(0, sc.scrollTop + r.top - v.top - off), behavior: center ? "smooth" : "auto" });
+  };
+  const select = (k) => { setSel(k); setMdEdit((m) => (m && m !== k ? null : m)); };
+  const editMd = (k) => { setSel(k); setMdEdit(k); focusCell(k, true); };
+  // the folded headings that hide cell K (its ancestors: each heading before it with a lower level than every heading in between) are opened
+  const unfoldTo = (k) => {
+    const cs = cellsRef.current, i = cs.findIndex((c) => c.key === k); if (i < 0) return;
+    let need = headOf(cs[i]) || 7; const open = [];
+    for (let j = i - 1; j >= 0 && need > 1; j--) { const lv = headOf(cs[j]); if (lv && lv < need) { if (foldedOf(cs[j])) open.push(cs[j].key); need = lv; } }
+    if (open.length) { setDirty(true); setCells((xs) => xs.map((c) => (open.includes(c.key) ? { ...c, raw: withFolded(c, false) } : c))); }
+  };
+  const toggleFold = (k) => upd(k, (x) => ({ raw: withFolded(x, !foldedOf(x)) }));
+  const jumpTo = (k) => { unfoldTo(k); select(k); setTimeout(() => { const el = document.getElementById("nbc-" + k); if (el) { el.focus({ preventScroll: true }); el.scrollIntoView({ block: "start", behavior: "smooth" }); } }, 30); };
+  // Shift+Enter: run (code), then land on the next visible cell (the editor of a code cell, a text cell as rendered), or a new code cell after the last
+  const advance = (k, runIt) => {
+    const cs = cellsRef.current, i = cs.findIndex((x) => x.key === k), c = cs[i]; if (!c) return;
+    if (runIt && c.type === "code") runCell(c.key);
+    setMdEdit(null);
+    const hid = hiddenRef.current; let j = i + 1;
+    while (j < cs.length && hid[cs[j].key]) j++;
+    if (j >= cs.length) { const n = insert(cs.length, "code", true); setTimeout(() => unfoldTo(n.key), 0); return; }
+    const nx = cs[j]; setSel(nx.key); focusCell(nx.key, nx.type !== "markdown" || !nx.src.trim());
+  };
+  // keys on a selected cell outside its editor (command mode, like Jupyter): Enter edits, Shift+Enter / Ctrl+Enter run, arrows move, Esc in an editor comes here
+  const cmdKey = (e) => {
+    const t = e.target; if (!sel || t.closest("textarea,input,select,[contenteditable=true],.nbj-ai,.nbc")) return;
+    const cs = cellsRef.current, i = cs.findIndex((x) => x.key === sel), c = cs[i]; if (!c) return;
+    const onBtn = !!t.closest("button,a");
+    if (e.key === "Enter" && e.shiftKey) { e.preventDefault(); advance(sel, true); }
+    else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); if (c.type === "code") runCell(sel); }
+    else if (onBtn) return;
+    else if (e.key === "Enter") { e.preventDefault(); if (c.type === "markdown") editMd(sel); else focusCell(sel, true); }
+    else if ((e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "j" || e.key === "k") && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      const by = e.key === "ArrowDown" || e.key === "j" ? 1 : -1, hid = hiddenRef.current; let j = i + by;
+      while (j >= 0 && j < cs.length && hid[cs[j].key]) j += by;
+      if (j < 0 || j >= cs.length) return;
+      e.preventDefault(); select(cs[j].key); focusCell(cs[j].key, false);
+    }
+  };
   const key = (k, e) => {
     const cs = cellsRef.current, i = cs.findIndex((x) => x.key === k), c = cs[i]; if (!c) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "s") { e.preventDefault(); save(); }
     else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") { e.preventDefault(); openFind(); }
-    else if (e.shiftKey && e.key === "Enter") {                       // run, then land in the next cell ready to type (a new one after the last)
-      e.preventDefault(); if (c.type === "code") runCell(c.key);
-      if (i === cs.length - 1) insert(i + 1, "code", true); else { const nk = cs[i + 1].key; setSel(nk); focusCell(nk); }
-    }
-    else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); runCell(c.key); }
-    else if (e.key === "Escape" && c.type === "markdown") { e.preventDefault(); setSel(null); }
+    else if (e.shiftKey && e.key === "Enter" && !e.isComposing) { e.preventDefault(); advance(c.key, true); }   // run, then the next cell (a new one after the last)
+    else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); if (c.type === "code") runCell(c.key); else { setMdEdit(null); focusCell(c.key, false); } }
+    else if (e.key === "Escape") { e.preventDefault(); setMdEdit(null); focusCell(c.key, false); }           // leave the editor: the cell stays selected
   };
   const fileExtra = () => [["Save", "check", isMacJ ? "⌘S" : "Ctrl+S", !dirty, save], ["Revert to saved", "refresh", "", !dirty, () => { setCells(null); load(); }],
     ["Download as Python (.py)", "download", "", !cellsRef.current.length, () => saveBlob(new Blob([toPy(cellsRef.current)], { type: "text/x-python" }), path.split("/").pop().replace(/\.ipynb$/i, "") + ".py")], "-"];
-  fx.current = { upd, insert, move, remove, retype, setSql, runCell, interrupt, setSel, setAiOpen, setAi, openCtx, aiApply, ctxFor, wordsFor, key, kern, post };
+  // ---- what the chat window sees and does: short ids per cell (stable while the cell lives), the notebook as context, applying its blocks
+  const idMap = () => { const m = new Map(), used = new Set(); for (const c of cellsRef.current) { const b = c.key.replace(/[^A-Za-z0-9]/g, "") || "c"; let n = 6, id = b.slice(0, n); while (used.has(id) && n < b.length) id = b.slice(0, ++n); if (used.has(id)) id = b + used.size; used.add(id); m.set(c.key, id); } return m; };
+  const keyOf = (id) => { const cs = cellsRef.current, x = String(id || "").replace(/^#/, ""); if (/^\d+$/.test(x)) { const c = cs[+x - 1]; return c ? c.key : ""; } for (const [k, v] of idMap()) if (v === x || k === x) return k; return ""; };
+  const numOf = (id) => { const k = keyOf(id), i = cellsRef.current.findIndex((c) => c.key === k); return i < 0 ? "" : i + 1; };
+  const kName0 = () => (kern.specs.find((x) => x.name === kern.k.name) || {}).display || kern.k.name || "Kernel";
+  const chatCtx = (withFocus) => {
+    const ids = idMap(), cs = cellsRef.current, fi = withFocus ? cs.findIndex((c) => c.key === sel) : -1;
+    return { lang, kernel: { name: kName0(), state: kern.k.state }, focus: fi < 0 ? "" : ids.get(sel), cells: cs.map((c, i) => { const near = fi < 0 ? i >= cs.length - 4 : Math.abs(i - fi) <= 6;
+      return { id: ids.get(c.key), n: i + 1, type: sqlOf(c) ? "sql" : c.type, src: c.src.slice(0, near ? 4000 : 600), out: c.type === "code" ? outText(c, near ? 800 : 200) : "", err: c.type === "code" ? errText(c).slice(-(near ? 1500 : 300)) : "", ec: (c.raw && c.raw.execution_count) ?? null, run: run[c.key] || "" }; }) };
+  };
+  const chatApply = async (a) => {
+    const cs = cellsRef.current; let key = "";
+    if (a.op === "new") {
+      const ak = a.after ? keyOf(a.after) : sel, ai = ak ? cs.findIndex((c) => c.key === ak) : -1;
+      key = insert(ai < 0 ? cs.length : ai + 1, /^(markdown|md|text)$/.test(a.lang) ? "markdown" : a.lang === "sql" ? "sql" : "code", false, { src: a.src || "" }).key;
+    } else {
+      key = keyOf(a.cell); if (!key) throw new Error("This notebook has no cell " + a.cell);
+      if (a.op === "replace") upd(key, { src: a.src || "" });
+    }
+    await sleep(40);                                                   // the new source reaches cellsRef (runCell reads it there)
+    unfoldTo(key); setSel(key); setMdEdit(null);
+    const el = document.getElementById("nbc-" + key); if (el) scrollTo(el);
+    const id = idMap().get(key) || "", n = cellsRef.current.findIndex((c) => c.key === key) + 1, c0 = cellsRef.current.find((c) => c.key === key);
+    if (!a.run || !c0 || c0.type !== "code") return { ran: false, ok: true, id, n };
+    const ok = await runCell(key); await sleep(40);
+    const c = cellsRef.current.find((x) => x.key === key) || c0, er = errText(c);
+    return { ran: true, ok: ok && !er, id, n, out: outText(c, 1500) || (ok ? "" : kern.k.err || "the cell did not run (kernel not ready?)"), err: er };
+  };
+  const cellInfo = (k) => { const c = cellsRef.current.find((x) => x.key === k); return c ? { type: sqlOf(c) ? "SQL" : c.type === "markdown" ? "text" : c.type, head: (c.src.split("\n").find((l) => l.trim()) || "(empty)").trim().slice(0, 60) } : null; };
+  const kstate = () => kName0() + " · " + ({ idle: "idle", busy: "busy", starting: "starting", dead: "offline" }[kern.k.state] || kern.k.state);
+  fx.current = { upd, insert, move, remove, retype, setSql, runCell, interrupt, setSel, select, editMd, setMdEdit, toggleFold, jumpTo, setAiOpen, setAi, openCtx, aiApply, ctxFor, wordsFor, key, kern, post,
+    sel, idMap, keyOf, numOf, chatCtx, chatApply, cellInfo, kstate };
+  const chatNb = useMemo(() => ({ ctx: (f) => fx.current.chatCtx(f), kid: () => fx.current.kern.live().kid || "", focusId: () => (fx.current.sel ? fx.current.idMap().get(fx.current.sel) || "" : ""),
+    apply: (a) => fx.current.chatApply(a), numOf: (id) => fx.current.numOf(id), idOf: (k) => fx.current.idMap().get(k) || "", show: (id) => { const k = fx.current.keyOf(id); if (k) fx.current.jumpTo(k); },
+    cellInfo: (k) => fx.current.cellInfo(k), kstate: () => fx.current.kstate() }), []);
+  const openChat = (on) => { setChat(on); LS.set("chat_" + server + "|" + path, on || null); };
+  const setDock = (v) => { setDockS(v); LS.set("chatdock", v); };
+  // collapsed headings -> the cells they hide (hiddenRef: for Shift+Enter and the arrows) and what each heading shows ("o", "c:N:R")
+  const folds = useMemo(() => {
+    const by = {}, info = {}; let reg = null;
+    for (const c of cells || []) {
+      const lv = headOf(c);
+      if (reg && lv && lv <= reg.lv) reg = null;
+      if (reg) { by[c.key] = reg.key; info[reg.key].n++; if (run[c.key]) info[reg.key].r++; continue; }
+      if (lv) { const on = foldedOf(c); info[c.key] = { on, n: 0, r: 0 }; if (on) reg = { key: c.key, lv }; }
+    }
+    return { by, info };
+  }, [cells, run]);
+  hiddenRef.current = folds.by;
+  useEffect(() => { if (sel && folds.by[sel]) setSel(folds.by[sel]); }, [folds]);   // the selected cell was folded away: its heading takes the selection
   if (err) return html`<div class="empty"><div>${Ic("alert", 24)}<div>${err}</div></div></div>`;
   if (!cells) return html`<div class="empty"><div class="shine">Opening…</div></div>`;
   const st = kern.k.state, busy = Object.keys(run).length > 0, kOk = !!kern.k.id && st !== "dead", sugg = settings.suggest.on ? settings.suggest.delay : 0;
@@ -489,6 +624,7 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
           ["Hide all outputs", "eye", "", !anyOut, () => allOut((c) => ({ raw: withHidden(c, true) }))], ["Show all outputs", "eye", "", !cells.some(hiddenOf), () => allOut((c) => ({ raw: withHidden(c, false) }))],
           ["Scroll long outputs", "shrink", "Each in a box with its own scroll", false, () => allOut((c) => ({ raw: withScroll(c, true) }))], ["Expand all outputs", "expand", "Full height", false, () => allOut((c) => ({ raw: withScroll(c, false) }))]], () => setOutMenu(false))}<//>
       <span class="grow"></span>
+      <button class=${"btn sm ghost nbj-chatbtn" + (chat ? " on" : "")} title="Notebook chat: works on this notebook, keeps its history" aria-pressed=${chat} onClick=${() => openChat(!chat)}>${Ic("sparkles", 13)} Chat</button>
       <button class="ibtn sm" title="Find and replace (Ctrl/Cmd+F)" aria-label="Find and replace" onClick=${openFind}>${Ic("search", 15)}</button>
       ${stateTag}
       <button class=${"btn sm nbj-save" + (saveErr ? " bad" : "")} disabled=${!dirty && !saveErr} title=${saveErr || (isMacJ ? "⌘S" : "Ctrl+S")} onClick=${save}>${busySave ? html`<i class="spin"></i>` : !dirty && !saveErr ? Ic("check", 12) : ""} ${saveLabel}</button>
@@ -501,8 +637,10 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
       <div class="nbj-ff"><input placeholder="Replace with" value=${fnd.r} onInput=${(e) => setFnd({ ...fnd, r: e.target.value })} aria-label="Replace with"/></div>
       <button class="btn sm" disabled=${!matches.length} onClick=${replaceOne}>Replace</button><button class="btn sm" disabled=${!matches.length} onClick=${replaceAll}>Replace all</button>
       <span class="grow"></span><button class="ibtn sm" title="Close (Esc)" aria-label="Close find" onClick=${() => setFnd(null)}>${Ic("x", 14)}</button></div>`}
-    <div class="nb-cells">${!cells.length ? html`<div class="nbj-emptynb"><p class="mute">This notebook has no cells yet.</p><div class="nb-add"><button type="button" onClick=${() => insert(0, "code", true)}>${Ic("plus", 12)} Code</button><button type="button" onClick=${() => insert(0, "markdown")}>${Ic("plus", 12)} Text</button><button type="button" onClick=${() => insert(0, "sql", true)}>${Ic("plus", 12)} SQL</button></div></div>`
-      : cells.map((c, i) => html`<${Cell} key=${c.key} c=${c} i=${i} last=${i === cells.length - 1} sel=${sel === c.key} rs=${run[c.key] || ""} aiOpen=${aiOpen === c.key} marks=${marksOf(c.key)} lang=${lang} kOk=${kOk} sugg=${sugg} conns=${conns} fx=${fx}/>`)}</div>
+    <div class=${"nbj-body" + (chat && dock ? " docked" : "")}><div class="nb-cells" onKeyDown=${cmdKey}>${!cells.length ? html`<div class="nbj-emptynb"><p class="mute">This notebook has no cells yet.</p><div class="nb-add"><button type="button" onClick=${() => insert(0, "code", true)}>${Ic("plus", 12)} Code</button><button type="button" onClick=${() => insert(0, "markdown")}>${Ic("plus", 12)} Text</button><button type="button" onClick=${() => insert(0, "sql", true)}>${Ic("plus", 12)} SQL</button></div></div>`
+      : cells.map((c, i) => { if (folds.by[c.key]) return null; const f = folds.info[c.key];
+        return html`<${Cell} key=${c.key} c=${c} i=${i} last=${i === cells.length - 1} sel=${sel === c.key} edit=${mdEdit === c.key} fold=${f ? (f.on ? "c:" + f.n + ":" + f.r : "o") : ""} rs=${run[c.key] || ""} aiOpen=${aiOpen === c.key} marks=${marksOf(c.key)} lang=${lang} kOk=${kOk} sugg=${sugg} conns=${conns} fx=${fx}/>`; })}</div>
+      ${chat && html`<${NbChat} server=${server} path=${path} post=${post} nb=${chatNb} sel=${sel} run=${run} dock=${dock} setDock=${setDock} close=${() => openChat(false)}/>`}</div>
     ${ctx && html`<${CtxMenu} at=${ctx.at} items=${ctxItems(ctx.key)} close=${() => setCtx(null)}/>`}
     <div class="ebar"><span class=${saveErr ? "nbj-bad" : ""} title=${saveErr}>${saveErr ? "Auto-save failed: " + saveErr.slice(0, 80) : dirty ? "Unsaved changes" : "All changes saved"}</span><label class="nbj-auto" title="Save changes automatically"><input type="checkbox" checked=${auto} onChange=${(e) => { setAuto(e.target.checked); LS.set("auto", e.target.checked); }}/> Auto-save</label><span>${cells.length} cell${cells.length === 1 ? "" : "s"}</span><span class="grow"></span>
       ${settings.suggest.on && ai.s && ai.s !== "ok" && html`<span class=${ai.s === "err" ? "nbj-bad" : ""} title=${ai.m || "AI suggestions"}>${ai.s === "busy" ? "Suggesting…" : ai.s === "err" ? "Suggestions failed: " + ai.m.slice(0, 60) : ""}</span>`}
@@ -656,30 +794,76 @@ function Running({ server, post, tabs, cur, open, closeTab, newTerm, onTermGone 
         : html`<p class="mute small nbj-r0">No terminal. <button class="linkbtn" onClick=${newTerm}>Open one</button></p>`)}`}</div>`;
 }
 
+// ---------- editor panes: the open tabs in 1-4 panes side by side (row) or stacked (col). A tab lives in one pane; dragging it onto a tab bar moves it
+// there, onto the edge of a pane splits it. Tab contents never move in the DOM (an iframe would reload, a notebook would re-open): they are all children
+// of one grid and only their grid area changes.
+const MAXP = 4, TABT = "application/x-nbj-tab", FILET = "application/x-nbj-file";
+function normLay(l) {
+  l = l || {};
+  let ps = (Array.isArray(l.panes) ? l.panes : []).map((p) => { const tabs = [...new Set((p && p.tabs || []).filter((t) => typeof t === "string" && t))]; return { tabs, cur: tabs.includes(p.cur) ? p.cur : tabs[tabs.length - 1] || "" }; });
+  let sz = ps.map((_, i) => (Array.isArray(l.sizes) && +l.sizes[i] > 0 ? +l.sizes[i] : 1)), act = Math.min(Math.max(0, +l.act || 0), Math.max(0, ps.length - 1));
+  if (ps.length > 1) {                                                     // an emptied pane goes away (the active one: its neighbour becomes active)
+    const keep = ps.map((p) => p.tabs.length > 0), before = keep.slice(0, act).filter(Boolean).length;
+    ps = ps.filter((_, i) => keep[i]); sz = sz.filter((_, i) => keep[i]); act = Math.min(keep[act] ? before : Math.max(0, before - 1), Math.max(0, ps.length - 1));
+  }
+  if (!ps.length) { ps = [{ tabs: [], cur: "" }]; sz = [1]; act = 0; }
+  const tot = sz.reduce((a, b) => a + b, 0);                              // fr sizes that sum to less than 1 leave part of the page empty
+  sz = sz.map((x) => Math.round((x * sz.length / tot) * 1000) / 1000);
+  return { dir: l.dir === "col" ? "col" : "row", panes: ps, sizes: sz, act };
+}
+const loadLay = (sid) => { const l = LS.get("lay_" + sid, null); return normLay(l && Array.isArray(l.panes) ? l : { panes: [{ tabs: LS.get("tabs_" + sid, []), cur: LS.get("cur_" + sid, "") }] }); };
+const mapLay = (l, f) => ({ ...l, panes: l.panes.map((p) => ({ tabs: p.tabs.map(f), cur: p.cur && f(p.cur) })) });
+const filterLay = (l, ok) => ({ ...l, panes: l.panes.map((p) => ({ tabs: p.tabs.filter(ok), cur: ok(p.cur) ? p.cur : "" })) });
+const openLay = (l, p, pi) => {
+  const j = l.panes.findIndex((x) => x.tabs.includes(p));
+  if (j >= 0) return { ...l, act: j, panes: l.panes.map((x, k) => (k === j ? { ...x, cur: p } : x)) };
+  const t = pi == null || !l.panes[pi] ? l.act : pi;
+  return { ...l, act: t, panes: l.panes.map((x, k) => (k === t ? { tabs: [...x.tabs, p], cur: p } : x)) };
+};
+const moveLay = (l, p, to, idx) => {                                       // P (open or not) into pane TO at IDX (end when null)
+  const ps = l.panes.map((x) => ({ ...x, tabs: [...x.tabs] })), from = ps.findIndex((x) => x.tabs.includes(p));
+  if (!ps[to]) return l;
+  if (from >= 0) { const fi = ps[from].tabs.indexOf(p); ps[from].tabs.splice(fi, 1); if (from === to && idx != null && idx > fi) idx--; }
+  const t = ps[to].tabs; t.splice(idx == null || idx > t.length ? t.length : Math.max(0, idx), 0, p); ps[to].cur = p;
+  return { ...l, panes: ps, act: to };
+};
+const sideDir = (side) => (side === "left" || side === "right" ? "row" : "col");
+const canSplit = (l, side) => l.panes.length < MAXP && (l.panes.length < 2 || l.dir === sideDir(side));
+const splitLay = (l, p, at, side) => {                                     // a new pane with P on SIDE of pane AT (null: this split is not possible)
+  if (!canSplit(l, side) || !l.panes[at]) return null;
+  const ps = l.panes.map((x) => ({ ...x, tabs: x.tabs.filter((t) => t !== p) })), sz = [...l.sizes], ins = side === "left" || side === "top" ? at : at + 1, half = (sz[at] || 1) / 2;
+  sz[at] = half; ps.splice(ins, 0, { tabs: [p], cur: p }); sz.splice(ins, 0, half);
+  return { dir: sideDir(side), panes: ps, sizes: sz, act: ins };
+};
+
 // ---------- workspace: file panel + tabs
 function Workspace({ server, servers, conns, settings, models, post, api, go, use, setSettings, onManage, onLive }) {
   const sid = server.id;
   const [dir, setDir] = useState(LS.get("dir_" + sid, "")), [kids, setKids] = useState({}), [exp, setExp] = useState(() => LS.get("exp_" + sid, [])), [err, setErr] = useState(""), [loading, setLoading] = useState({});
-  const [tabs, setTabs] = useState(() => LS.get("tabs_" + sid, [])), [cur, setCur] = useState(() => LS.get("cur_" + sid, "")), [panel, setPanel] = useState(() => LS.get("panel", "files")), [outline, setOutline] = useState({}), [jump, setJump] = useState(null);
+  const [lay, setLay] = useState(() => loadLay(sid)), [panel, setPanel] = useState(() => LS.get("panel", "files")), [outline, setOutline] = useState({}), [nbst, setNbst] = useState({}), apis = useRef({});
+  const L = (f) => setLay((l) => normLay(f(l) || l));
+  const tabs = lay.panes.flatMap((p) => p.tabs), cur = lay.panes[lay.act].cur;
+  const [dnd, setDnd] = useState(null), [tdrop, setTdrop] = useState(null), [zone, setZone] = useState(null), panesEl = useRef(), seen = useRef(new Map());
+  const [absRoot, setAbsRoot] = useState(server.abs_root || "");
   const [q, setQ] = useState(""), [newMenu, setNewMenu] = useState(false), dirties = useRef({}), fileIn = useRef();
   const [drop, setDrop] = useState(null), [upl, setUpl] = useState(null), uplStop = useRef(false), dragSrc = useRef("");
   const loadDir = (d) => { setLoading((l) => ({ ...l, [d]: 1 })); return post("jupyter/ls", { server: sid, path: d }).then((r) => { setKids((k) => ({ ...k, [r.path || ""]: r.items })); setErr(""); if (!d && server.kind === "local" && !server.running && onLive) onLive(); }).catch((e) => { setErr(e.message); setKids((k) => ({ ...k, [d]: k[d] || [] })); }).finally(() => setLoading((l) => { const n = { ...l }; delete n[d]; return n; })); };
   const refresh = () => { const ds = new Set(["", ...exp]); ds.forEach((d) => loadDir(d)); };
-  useEffect(() => { setKids({}); setErr(""); setDir(LS.get("dir_" + sid, "")); const e = LS.get("exp_" + sid, []); setExp(e); ["", ...e].forEach((d) => loadDir(d)); setTabs(LS.get("tabs_" + sid, [])); setCur(LS.get("cur_" + sid, ""));
-    post("jupyter/running", { server: sid }).then((r) => { const live = new Set((r.terminals || []).map((t) => TERM + t.name)); setTabs((t) => t.filter((p) => !termOf(p) || live.has(p))); }).catch(() => {});   // terminal tabs whose terminal ended while away
+  useEffect(() => { setKids({}); setErr(""); setDir(LS.get("dir_" + sid, "")); const e = LS.get("exp_" + sid, []); setExp(e); ["", ...e].forEach((d) => loadDir(d)); setLay(loadLay(sid)); setAbsRoot(server.abs_root || "");
+    post("jupyter/running", { server: sid }).then((r) => { const live = new Set((r.terminals || []).map((t) => TERM + t.name)); L((l) => filterLay(l, (p) => !termOf(p) || live.has(p))); }).catch(() => {});   // terminal tabs whose terminal ended while away
   }, [sid]);
-  useEffect(() => { LS.set("tabs_" + sid, tabs); LS.set("cur_" + sid, cur); }, [tabs, cur, sid]);
+  useEffect(() => { LS.set("lay_" + sid, lay); }, [lay, sid]);
   useEffect(() => { LS.set("exp_" + sid, exp); LS.set("dir_" + sid, dir); }, [exp, dir, sid]);
   useEffect(() => { LS.set("panel", panel); }, [panel]);
   const up = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
   const toggle = (x) => { setDir(x.path); if (exp.includes(x.path)) setExp(exp.filter((e) => e !== x.path)); else { setExp([...exp, x.path]); if (!kids[x.path]) loadDir(x.path); } };
-  const open = (p) => { setTabs((t) => (t.includes(p) ? t : [...t, p])); setCur(p); if (!termOf(p)) setDir(up(p)); };
-  const newTerm = guard(async () => { const r = await post("jupyter/term/new", { server: sid }); open(TERM + r.name); });
-  const dropTab = (p) => setTabs((t) => t.filter((x) => x !== p));
-  useEffect(() => { if (cur && !tabs.includes(cur)) setCur(tabs[tabs.length - 1] || ""); }, [tabs]);       // the current tab went away (terminal shut down ...)
+  const open = (p, pane) => { L((l) => openLay(l, p, pane)); if (!termOf(p)) setDir(up(p)); };
+  // a terminal; CWD (a folder of the server) starts it there. Used as a click handler too (then CWD is the event)
+  const newTerm = guard(async (cwd, pane) => { const at = typeof cwd === "string" ? cwd : ""; const r = await post("jupyter/term/new", { server: sid, cwd: at }); open(TERM + r.name, pane); if (at) toast("Terminal " + r.name + " in " + at); });
+  const dropTab = (p) => L((l) => filterLay(l, (x) => x !== p));
   const closeTab = async (p) => {
     if (dirties.current[p] && dirties.current[p].current && !(await confirmBox({ title: "Close without saving?", text: p.split("/").pop() + " has unsaved changes.", ok: "Close", danger: true }))) return;
-    delete dirties.current[p]; const rest = tabs.filter((x) => x !== p); setTabs(rest); if (cur === p) setCur(rest[rest.length - 1] || "");
+    delete dirties.current[p]; dropTab(p);
     if (termOf(p)) toast("Terminal " + termOf(p) + " keeps running: shut it down in Running");
   };
   const dref = (p) => (dirties.current[p] ||= { current: false });
@@ -698,10 +882,10 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
   });
   const del = guard(async (it) => {
     if (!(await confirmBox({ title: "Delete " + it.name + "?", text: "It is removed from the Jupyter server.", ok: "Delete", danger: true }))) return;
-    await post("jupyter/file/delete", { server: sid, path: it.path }); setTabs((t) => t.filter((x) => x !== it.path && !x.startsWith(it.path + "/"))); if (cur === it.path) setCur(""); loadDir(up(it.path));
+    await post("jupyter/file/delete", { server: sid, path: it.path }); L((l) => filterLay(l, (x) => x !== it.path && !x.startsWith(it.path + "/"))); loadDir(up(it.path));
   });
   // tabs (and the clipboard) follow a file or folder that was renamed / moved from A to B
-  const moved = (a, b) => { const m = (x) => (x === a ? b : x.startsWith(a + "/") ? b + x.slice(a.length) : x); setTabs((t) => t.map(m)); setCur((c) => m(c)); if (nbClip && nbClip.sid === sid) nbClip = { ...nbClip, path: m(nbClip.path) }; };
+  const moved = (a, b) => { const m = (x) => (x === a ? b : x.startsWith(a + "/") ? b + x.slice(a.length) : x); L((l) => mapLay(l, m)); if (nbClip && nbClip.sid === sid) nbClip = { ...nbClip, path: m(nbClip.path) }; };
   // ---- right-click menu of a file, a folder, an open tab or the empty list (paths are the server's; "" = its top folder)
   const [fctx, setFctx] = useState(null), [, setClipV] = useState(0);
   const openF = (e, it, extra) => { e.preventDefault(); e.stopPropagation(); setFctx({ at: menuAt(e), it, extra }); };
@@ -731,13 +915,29 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
     saveBlob(blob, it.name);
   });
   const uploadTo = (d) => { setDir(d); fileIn.current && fileIn.current.click(); };
-  const fullPath = (p) => (server.abs_root ? server.abs_root.replace(/\/+$/, "") + "/" + p : "");
+  // the absolute path on the server's machine: a local server knows its folder, others are asked (a live kernel tells its working folder)
+  const absOf = (r, p) => { const win = /^[A-Za-z]:\\/.test(r) || (r.includes("\\") && !r.includes("/")), sep = win ? "\\" : "/"; return p ? r.replace(/[\\/]+$/, "") + sep + p.split("/").join(sep) : r; };
+  const copyAbs = guard(async (p) => {
+    let r = absRoot;
+    if (!r) { r = (await post("jupyter/root", { server: sid })).root || ""; if (r) setAbsRoot(r); }
+    if (!r) return toast("The server's folder is not known yet: open a notebook on it (its kernel tells the folder), then copy again");
+    copyText(absOf(r, p));
+  });
+  const paneItems = (p) => {
+    const i = lay.panes.findIndex((x) => x.tabs.includes(p)), pn = lay.panes[i]; if (!pn) return [];
+    const solo = pn.tabs.length < 2, n = lay.panes.length;
+    return [["Split right", "splitr", "", solo || !canSplit(lay, "right"), () => L((l) => splitLay(l, p, i, "right"))], ["Split down", "splitd", "", solo || !canSplit(lay, "bottom"), () => L((l) => splitLay(l, p, i, "bottom"))],
+      n > 1 && ["Move to the next pane", "right", "", false, () => L((l) => moveLay(l, p, (i + 1) % n))], n > 1 && ["Join all panes", "layers", "", false, () => L((l) => ({ ...l, panes: [{ tabs: l.panes.flatMap((x) => x.tabs), cur: l.panes[l.act].cur }], sizes: [1], act: 0 }))],
+      ["Close other tabs", "x", "", solo, async () => { for (const x of pn.tabs) if (x !== p) await closeTab(x); }]];
+  };
   const fItems = (it, tab, extra) => {
     const c = nbClip, mod = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl+";
     if (!it) return [["New notebook", "book", "", false, () => mk("notebook", "")], ["New file", "file", "", false, () => mk("file", "")], ["New folder", "folder", "", false, () => mk("directory", "")], ["Upload files…", "upload", "", !!upl, () => uploadTo("")], "-",
-      [c ? (c.cut ? "Paste (move " : "Paste (") + c.name + ")" : "Paste", "clip", mod + "V", !c, () => fPaste("")], "-", ["Refresh", "refresh", "", false, refresh]];
+      [c ? (c.cut ? "Paste (move " : "Paste (") + c.name + ")" : "Paste", "clip", mod + "V", !c, () => fPaste("")], "-", ["Open terminal in " + (dir ? dir.split("/").pop() : "the top folder"), "terminal", "", false, () => newTerm(dir)], ["Copy absolute path of " + (dir ? dir.split("/").pop() : "the top folder"), "link", "", false, () => copyAbs(dir)], "-", ["Refresh", "refresh", "", false, refresh]];
+    if (it.type === "terminal") return [...paneItems(it.path), "-", ["Close tab", "x", "", false, () => closeTab(it.path)]];
     const isDir = it.type === "directory", here = isDir ? it.path : up(it.path);
     return [...(extra || []),
+      ...(tab ? paneItems(it.path) : []),
       tab ? ["Close tab", "x", "", false, () => closeTab(it.path)] : isDir ? [exp.includes(it.path) ? "Collapse" : "Expand", "folder", "", false, () => toggle(it)] : ["Open", it.type === "notebook" ? "book" : "file", "", false, () => open(it.path)],
       "-",
       isDir && ["New notebook here", "book", "", false, () => mk("notebook", it.path)], isDir && ["New file here", "file", "", false, () => mk("file", it.path)], isDir && ["New folder here", "folder", "", false, () => mk("directory", it.path)], isDir && ["Upload files here…", "upload", "", !!upl, () => uploadTo(it.path)],
@@ -746,7 +946,8 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
       "-",
       ["Rename…", "edit", "F2", false, () => rename(it)],
       "-",
-      ["Copy path", "link", "", false, () => copyText(it.path)], fullPath(it.path) && ["Copy full path", "link", "", false, () => copyText(fullPath(it.path))], ["Copy name", "copy", "", false, () => copyText(it.name)],
+      ["Copy relative path", "link", "", false, () => copyText(it.path)], ["Copy absolute path", "link", "", false, () => copyAbs(it.path)], ["Copy name", "copy", "", false, () => copyText(it.name)],
+      [isDir ? "Open terminal here" : "Open terminal in its folder", "terminal", "", false, () => newTerm(here)],
       ["Download", "download", "", isDir, () => fDownload(it)],
       it.type === "notebook" && ["Use as a Works node…", "flow", "", false, () => expose(it.path)],
       "-",
@@ -824,7 +1025,7 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
     if (src) { dragSrc.current = ""; if (!canMove(src, to)) return; const dest = (to ? to + "/" : "") + src.split("/").pop();
       if ((kids[to] || []).some((x) => x.name === src.split("/").pop())) return toast(src.split("/").pop() + " already exists in " + (to || "the top folder"));
       await post("jupyter/file/rename", { server: sid, path: src, to: dest });
-      setTabs((t) => t.map((x) => (x === src ? dest : x.startsWith(src + "/") ? dest + x.slice(src.length) : x))); setCur((c) => (c === src ? dest : c.startsWith(src + "/") ? dest + c.slice(src.length) : c));
+      moved(src, dest);
       reveal(to); loadDir(up(src)); loadDir(to); return; }
     if (upl) return toast("An upload is already running");
     const { items, dirs } = await collect(e.dataTransfer);
@@ -838,7 +1039,7 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
   const rowOf = (x, depth) => {
     const isDir = x.type === "directory", on = isDir ? exp.includes(x.path) : false;
     return html`<div class=${"nbj-f" + (cur === x.path ? " on" : "") + (isDir && dir === x.path ? " tgt" : "") + (drop && isDir && drop.to === x.path ? " drop" : "")} key=${x.path} style=${{ paddingLeft: 6 + depth * 14 + "px", "--d": depth }} role="treeitem" aria-expanded=${isDir ? on : undefined} tabindex="0" title=${x.path}
-      data-drop=${isDir ? x.path : up(x.path)} draggable="true" onDragStart=${(e) => { dragSrc.current = x.path; e.dataTransfer.setData(NBJ, x.path); e.dataTransfer.effectAllowed = "move"; }} onDragEnd=${() => { dragSrc.current = ""; setDrop(null); }}
+      data-drop=${isDir ? x.path : up(x.path)} draggable="true" onDragStart=${(e) => { dragSrc.current = x.path; e.dataTransfer.setData(NBJ, x.path); if (!isDir) { e.dataTransfer.setData(FILET, x.path); setTimeout(() => setDnd({ kind: "file", p: x.path }), 0); } e.dataTransfer.effectAllowed = isDir ? "move" : "copyMove"; }} onDragEnd=${() => { dragSrc.current = ""; setDrop(null); endDnd(); }}
       onClick=${() => (isDir ? toggle(x) : open(x.path))} onContextMenu=${(e) => openF(e, x)} onKeyDown=${(e) => { if (e.key === "Enter") (isDir ? toggle(x) : open(x.path)); else rowKey(x)(e); }}>
       <span class=${"nbj-chev" + (on ? " o" : "") + (isDir ? "" : " none")}>${isDir ? Ic("right", 12) : ""}</span><span class=${"nbj-fi " + x.type}>${Ic(ic(x), 14)}</span>
       <span class=${"nbj-fn" + (isDir ? " dir" : "")}><span class="sq-ell">${x.name}</span></span>${isDir ? (kids[x.path] ? html`<span class="nbj-ct">${kids[x.path].length}</span>` : null) : (x.size != null ? html`<span class="nbj-ct">${x.size < 1024 ? x.size + "B" : x.size < 1048576 ? Math.round(x.size / 1024) + "K" : (x.size / 1048576).toFixed(1) + "M"}</span>` : null)}
@@ -849,6 +1050,73 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
   const rail = (id, icon, label, on, f) => html`<button class=${"nbj-rb" + (on ? " on" : "")} title=${label} aria-label=${label} aria-pressed=${on} onClick=${f}>${Ic(icon, 20)}</button>`;
   const filesOpen = panel === "files", outOpen = panel === "outline", setOpenP = panel === "settings", runOpen = panel === "running", anyPanel = filesOpen || outOpen || setOpenP || runOpen, heads = outline[cur] || [];
   const onOutline = useCallback((p, l) => setOutline((o) => (JSON.stringify(o[p]) === JSON.stringify(l) ? o : { ...o, [p]: l })), []);
+  // Contents: each heading shows whether a cell of its section runs (spinner on the deepest heading, a dot on the ones above), waits or failed
+  const tocBody = () => {
+    const api = apis.current[cur], st = nbst[cur] || {}, rmap = st.run || {}, rk = Object.keys(rmap), running = rk.filter((k) => rmap[k] === "run"), nWait = rk.length - running.length;
+    const has = (h, k) => h.keys && h.keys.includes(k), deep = new Set(running.map((k) => { let d = -1; heads.forEach((h, i) => { if (has(h, k)) d = i; }); return d; }));
+    let here = -1; if (st.sel) heads.forEach((h, i) => { if (has(h, st.sel)) here = i; });
+    const shown = []; let cut = 0;                                       // the headings inside a collapsed section are hidden like its cells
+    heads.forEach((h, i) => { if (cut && h.level > cut) return; cut = h.fold === "c" ? h.level : 0; shown.push([h, i]); });
+    return html`${rk.length > 0 && html`<button class="nbj-tocrun" title="Show the running cell" onClick=${() => api && api.jumpTo(running[0] || rk[0])}><i class=${"nbj-kdot " + (running.length ? "run" : "wait")}></i><span class="grow">${running.length ? "Running" : "Waiting to run"}${nWait && running.length ? " · " + nWait + " waiting" : nWait > 1 ? " · " + nWait + " cells" : ""}</span>${Ic("right", 12)}</button>`}
+      ${shown.length ? shown.map(([h, i]) => { const r = h.keys && h.keys.some((k) => rmap[k] === "run"), w = !r && h.keys && h.keys.some((k) => rmap[k] === "wait");
+        return html`<div key=${i} class=${"nbj-th3" + (i === here ? " here" : "")} style=${{ paddingLeft: 2 + (h.level - 1) * 14 + "px" }}>
+          ${h.fold ? html`<button class=${"nbj-tfold" + (h.fold === "o" ? " o" : "")} title=${h.fold === "c" ? "Expand the section" : "Collapse the section"} aria-label=${h.fold === "c" ? "Expand section" : "Collapse section"} aria-expanded=${h.fold === "o"} onClick=${() => api && api.toggleFold(h.key)}>${Ic("right", 11)}</button>` : html`<span class="nbj-tfold none"></span>`}
+          <button class="nbj-th2" onClick=${() => api && api.jumpTo(h.key)}><span class=${"sq-ell l" + Math.min(h.level, 3)}>${h.text}</span></button>
+          ${r ? html`<i class=${"nbj-tst " + (deep.has(i) ? "run" : "sub")} title="A cell in this section is running"></i>` : w ? html`<i class="nbj-tst wait" title="Cells in this section wait to run"></i>` : h.bad ? html`<i class="nbj-tst bad" title="A cell in this section failed"></i>` : ""}</div>`; })
+      : html`<p class="mute small" style="padding:10px 8px">No headings yet. Start a text cell with <code>#</code> or <code>##</code> and it appears here.</p>`}`;
+  };
+  const onRunState = useCallback((p, run, sel) => setNbst((o) => (o[p] && o[p].run === run && o[p].sel === sel ? o : { ...o, [p]: { run, sel } })), []);
+  const regApi = useCallback((p, a) => { if (a) apis.current[p] = a; else delete apis.current[p]; }, []);
+  // ---- panes: drag a tab (or a file from the list) onto a tab bar to move it there, onto a pane's edge to split, onto its middle to move it into it
+  const endDnd = () => { setDnd(null); setTdrop(null); setZone(null); };
+  const dragOk = (e) => { const t = [...(e.dataTransfer.types || [])]; return t.includes(TABT) || t.includes(FILET); };
+  const barOver = (i) => (e) => {
+    if (!dragOk(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = "move";
+    const els = [...e.currentTarget.querySelectorAll(".sq-tab")]; let idx = els.length;
+    for (let k = 0; k < els.length; k++) { const r = els[k].getBoundingClientRect(); if (e.clientX < r.left + r.width / 2) { idx = k; break; } }
+    if (!tdrop || tdrop.pane !== i || tdrop.idx !== idx) setTdrop({ pane: i, idx });
+  };
+  const barDrop = (i) => (e) => {
+    const p = e.dataTransfer.getData(TABT) || e.dataTransfer.getData(FILET); if (!p) return;
+    e.preventDefault(); const idx = tdrop && tdrop.pane === i ? tdrop.idx : null; L((l) => moveLay(l, p, i, idx)); if (!termOf(p)) setDir(up(p)); endDnd();
+  };
+  const zoneOver = (i) => (e) => {
+    if (!dragOk(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = "move";
+    const r = e.currentTarget.getBoundingClientRect(), x = (e.clientX - r.left) / r.width, y = (e.clientY - r.top) / r.height, m = Math.min(x, 1 - x, y, 1 - y);
+    let side = m > 0.22 ? "center" : m === x ? "left" : m === 1 - x ? "right" : m === y ? "top" : "bottom";
+    if (side !== "center" && !canSplit(lay, side)) side = "center";
+    if (!zone || zone.pane !== i || zone.side !== side) setZone({ pane: i, side });
+  };
+  const zoneDrop = (i) => (e) => {
+    const p = e.dataTransfer.getData(TABT) || e.dataTransfer.getData(FILET); if (!p) return;
+    e.preventDefault(); const side = zone && zone.pane === i ? zone.side : "center";
+    L((l) => (side === "center" ? moveLay(l, p, i) : splitLay(l, p, i, side) || moveLay(l, p, i))); if (!termOf(p)) setDir(up(p)); endDnd();
+  };
+  const row = lay.dir === "row", NP = lay.panes.length;
+  const gridStyle = row ? "grid-template-columns:" + lay.sizes.map((x) => "minmax(0," + x + "fr)").join(" 5px ") + ";grid-template-rows:auto minmax(0,1fr)"
+    : "grid-template-columns:minmax(0,1fr);grid-template-rows:" + lay.sizes.map((x) => "auto minmax(0," + x + "fr)").join(" 5px ");
+  const area = (i, part) => (row ? "grid-column:" + (2 * i + 1) + ";grid-row:" + part : "grid-column:1;grid-row:" + (3 * i + part));
+  const gripArea = (k) => (row ? "grid-column:" + (2 * k + 2) + ";grid-row:1 / 3" : "grid-column:1;grid-row:" + (3 * k + 3));
+  const dragGrip = (e, k) => {
+    const el = panesEl.current; if (!el) return;
+    const r = el.getBoundingClientRect(), s0 = [...lay.sizes], tot = s0.reduce((a, b) => a + b, 0), ppf = Math.max(1, ((row ? r.width : r.height) - (NP - 1) * 5) / tot), min = 160 / ppf, pair = s0[k] + s0[k + 1];
+    drag(e, row ? "x" : "y", (dx, dy) => { const a = Math.max(Math.min(min, pair / 2), Math.min(pair - Math.min(min, pair / 2), s0[k] + (row ? dx : dy) / ppf)); setLay((l) => ({ ...l, sizes: l.sizes.map((v, j) => (j === k ? a : j === k + 1 ? pair - a : v)) })); });
+  };
+  const paneIdx = {}; lay.panes.forEach((pn, i) => pn.tabs.forEach((p) => { paneIdx[p] = i; }));
+  tabs.forEach((p) => { if (!seen.current.has(p)) seen.current.set(p, seen.current.size + 1); });
+  const order = [...tabs].sort((a, b) => seen.current.get(a) - seen.current.get(b));        // DOM order of the tab contents: when each was opened, never the layout
+  const tabItem = (p) => (termOf(p) ? { path: p, name: "Terminal " + termOf(p), type: "terminal", tab: true } : { path: p, name: p.split("/").pop(), type: p.endsWith(".ipynb") ? "notebook" : "file", tab: true });
+  const tabEl = (p, i, ti) => {
+    const t = termOf(p), on = lay.panes[i].cur === p, busy = nbst[p] && Object.values(nbst[p].run || {}).includes("run");
+    return html`<div key=${p} role="tab" aria-selected=${on} draggable="true" class=${"sq-tab" + (on ? " on" : "") + (tdrop && tdrop.pane === i && tdrop.idx === ti ? " dropb" : tdrop && tdrop.pane === i && ti === lay.panes[i].tabs.length - 1 && tdrop.idx > ti ? " dropa" : "") + (dnd && dnd.p === p ? " dragged" : "")} title=${(t ? "Terminal " + t + " on " + server.name : p) + " · drag to move or split"}
+      onDragStart=${(e) => { e.dataTransfer.setData(TABT, p); e.dataTransfer.effectAllowed = "move"; setTimeout(() => setDnd({ kind: "tab", p }), 0); }} onDragEnd=${endDnd}
+      onClick=${() => L((l) => openLay(l, p))} onAuxClick=${(e) => { if (e.button === 1) { e.preventDefault(); closeTab(p); } }} onContextMenu=${(e) => openF(e, tabItem(p))}>
+      ${Ic(t ? "terminal" : p.endsWith(".ipynb") ? "book" : "file", 12)}<span class="sq-ell">${t ? "Terminal " + t : p.split("/").pop()}</span>${busy ? html`<i class="nbj-kdot run nbj-tabrun" title="A cell is running"></i>` : ""}
+      <button class="ibtn sm" aria-label="Close tab" title=${t ? "Close the tab (the terminal keeps running)" : "Close"} onClick=${(e) => { e.stopPropagation(); closeTab(p); }}>${Ic("x", 11)}</button></div>`;
+  };
+  const content = (p, active) => (termOf(p) ? html`<${RemoteTerm} server=${sid} name=${termOf(p)} post=${post} api=${api} active=${active} gone=${() => dropTab(p)}/>`
+    : p.endsWith(".ipynb") ? html`<${Notebook} server=${sid} path=${p} post=${post} api=${api} conns=${conns} settings=${settings} models=${models} dirtyRef=${dref(p)} onExpose=${expose} onOutline=${onOutline} onFileMenu=${fileMenu} onRunState=${onRunState} regApi=${regApi}/>`
+    : html`<${FileView} server=${sid} path=${p} post=${post} dirtyRef=${dref(p)} onFileMenu=${fileMenu} settings=${settings}/>`);
   const [pw, setPw] = useState(() => LS.get("pw", 280));                // side panel width (drag the gap next to it)
   const dragPanel = (e) => { const w0 = pw; let w = w0; drag(e, "x", (dx) => setPw((w = Math.max(200, Math.min(Math.min(720, innerWidth * 0.55), w0 + dx)))), () => LS.set("pw", Math.round(w))); };
   return html`<div class=${"nbj-ws2 rsz" + (anyPanel ? "" : " nopanel")} style=${"--sq-pw:" + pw + "px"}>
@@ -862,6 +1130,7 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
         <button class="ibtn sm" title=${"Upload files to " + (dir || "the top folder") + " (or drop files and folders on the list)"} aria-label="Upload" disabled=${!!upl} onClick=${() => fileIn.current.click()}>${Ic("upload", 16)}</button>
         <button class="ibtn sm" title="Refresh" aria-label="Refresh" onClick=${refresh}>${Ic("refresh", 16)}</button>
         <button class="ibtn sm" title="Top folder" aria-label="Top folder" onClick=${() => setDir("")}>${Ic("home", 16)}</button>
+        <button class="ibtn sm" title=${"Open a terminal in " + (dir || "the top folder")} aria-label="Open a terminal in this folder" onClick=${() => newTerm(dir)}>${Ic("terminal", 16)}</button>
         <input class="nbj-q" placeholder="Filter" value=${q} onInput=${(e) => setQ(e.target.value)} aria-label="Filter files"/><input type="file" multiple hidden ref=${fileIn} onChange=${(e) => { upload([...e.target.files].map((f) => ({ rel: f.name, file: f }))); e.target.value = ""; }}/></div>
       ${upl && html`<div class="nbj-upl" role="status"><div class="row" style="gap:6px"><i class="spin"></i><span class="small grow sq-ell">Uploading ${upl.of > 1 ? upl.n + 1 + " of " + upl.of + " · " : ""}${upl.name.split("/").pop()}</span><button class="ibtn sm" title="Stop the upload" aria-label="Stop the upload" onClick=${() => { uplStop.current = true; }}>${Ic("x", 12)}</button></div><div class="nbj-uplbar"><i style=${{ width: Math.round(upl.pct * 100) + "%" }}></i></div></div>`}
       ${drop && html`<div class="nbj-droph">${Ic(drop.move ? "folder" : "upload", 13)} ${drop.move ? "Move to " : "Drop to upload to "}<b>${drop.to || "top folder"}</b></div>`}
@@ -876,9 +1145,7 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
       <${Running} server=${sid} post=${post} tabs=${tabs} cur=${cur} open=${open} closeTab=${closeTab} newTerm=${newTerm} onTermGone=${(n) => dropTab(TERM + n)}/></aside>`}
     ${outOpen && html`<aside class="nbj-panel" aria-label="Table of contents">
       <div class="nbj-ph"><b>Contents</b><span class="nbj-srvname sq-ell" title=${cur}>${cur ? cur.split("/").pop() : ""}</span><span class="grow"></span><button class="ibtn sm" title="Close panel" aria-label="Close panel" onClick=${() => setPanel("")}>${Ic("x", 14)}</button></div>
-      <nav class="nbj-list nbj-toc">${!cur.endsWith(".ipynb") ? html`<p class="mute small" style="padding:10px 8px">Open a notebook to see its headings.</p>`
-        : heads.length ? heads.map((h, i) => html`<button key=${i} class="nbj-th2" style=${{ paddingLeft: 8 + (h.level - 1) * 14 + "px" }} onClick=${() => setJump({ path: cur, key: h.key, n: Date.now() })}><span class=${"sq-ell l" + Math.min(h.level, 3)}>${h.text}</span></button>`)
-        : html`<p class="mute small" style="padding:10px 8px">No headings yet. Start a text cell with <code>#</code> or <code>##</code> and it appears here.</p>`}</nav></aside>`}
+      <nav class="nbj-list nbj-toc">${!cur.endsWith(".ipynb") ? html`<p class="mute small" style="padding:10px 8px">Open a notebook to see its headings.</p>` : tocBody()}</nav></aside>`}
     ${setOpenP && html`<aside class="nbj-panel" aria-label="Settings">
       <div class="nbj-ph"><b>Settings</b><span class="grow"></span><button class="ibtn sm" title="Close panel" aria-label="Close panel" onClick=${() => setPanel("")}>${Ic("x", 14)}</button></div>
       <div class="nbj-list nbj-setbody">
@@ -889,10 +1156,15 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
         <h6 class="nbj-sec">AI help</h6>
         <${AiSettings} settings=${settings} models=${models} post=${post} setSettings=${setSettings}/>
       </div></aside>`}
-    <section class="nbj-main"><div class="sq-tabs" role="tablist">${tabs.map((p) => html`<div key=${p} role="tab" aria-selected=${p === cur} class=${"sq-tab" + (p === cur ? " on" : "")} title=${termOf(p) ? "Terminal " + termOf(p) + " on " + server.name : p} onClick=${() => setCur(p)} onContextMenu=${termOf(p) ? undefined : (e) => openF(e, { path: p, name: p.split("/").pop(), type: p.endsWith(".ipynb") ? "notebook" : "file", tab: true })}>${Ic(termOf(p) ? "terminal" : p.endsWith(".ipynb") ? "book" : "file", 12)}<span class="sq-ell">${termOf(p) ? "Terminal " + termOf(p) : p.split("/").pop()}</span>
-          <button class="ibtn sm" aria-label="Close tab" title=${termOf(p) ? "Close the tab (the terminal keeps running)" : "Close"} onClick=${(e) => { e.stopPropagation(); closeTab(p); }}>${Ic("x", 11)}</button></div>`)}${tabs.length > 0 && html`<button class="ibtn sm nbj-newterm" title="New terminal" aria-label="New terminal" onClick=${newTerm}>${Ic("plus", 12)}</button>`}</div>
-      <div class="nbj-stage">${!tabs.length && html`<div class="sq-empty big">${Ic("book", 28)}<div>Open a notebook from the file list</div><div class="mute small">Or create one with + — cells run on ${server.name}'s kernel. Terminals and kernels are under Running.</div></div>`}
-        ${tabs.map((p) => html`<div key=${sid + p} class="nbj-tab" hidden=${p !== cur}>${termOf(p) ? html`<${RemoteTerm} server=${sid} name=${termOf(p)} post=${post} api=${api} active=${p === cur} gone=${() => dropTab(p)}/>` : p.endsWith(".ipynb") ? html`<${Notebook} server=${sid} path=${p} post=${post} api=${api} conns=${conns} settings=${settings} models=${models} dirtyRef=${dref(p)} onExpose=${expose} onOutline=${onOutline} onFileMenu=${fileMenu} jump=${jump}/>` : html`<${FileView} server=${sid} path=${p} post=${post} dirtyRef=${dref(p)} onFileMenu=${fileMenu} settings=${settings}/>`}</div>`)}</div>
+    <section ref=${panesEl} class=${"nbj-main nbj-panes" + (NP > 1 ? " multi" : "") + (dnd ? " dnd" : "")} style=${gridStyle}>
+      <div class="nbj-pchrome">${lay.panes.map((pn, i) => html`<div key=${"b" + i} class=${"sq-tabs nbj-tbar" + (NP > 1 && i === lay.act ? " act" : "") + (tdrop && tdrop.pane === i && tdrop.idx >= pn.tabs.length ? " dropend" : "")} style=${area(i, 1)} role="tablist"
+          onDragOver=${barOver(i)} onDragLeave=${(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setTdrop(null); }} onDrop=${barDrop(i)}>
+          ${pn.tabs.map((p, ti) => tabEl(p, i, ti))}${pn.tabs.length > 0 && html`<button class="ibtn sm nbj-newterm" title="New terminal" aria-label="New terminal" onClick=${() => newTerm("", i)}>${Ic("plus", 12)}</button>`}</div>`)}
+        ${lay.panes.slice(1).map((_, k) => html`<div key=${"g" + k} class=${"nbj-pgrip " + lay.dir} style=${gripArea(k)} role="separator" aria-orientation=${row ? "vertical" : "horizontal"} title="Drag to resize (double-click: equal sizes)" onPointerDown=${(e) => dragGrip(e, k)} onDblClick=${() => L((l) => ({ ...l, sizes: l.sizes.map(() => 1) }))}></div>`)}
+        ${!tabs.length && html`<div class="sq-empty big" style=${area(0, 2)}>${Ic("book", 28)}<div>Open a notebook from the file list</div><div class="mute small">Or create one with + — cells run on ${server.name}'s kernel. Terminals and kernels are under Running. Drag a tab onto the edge of the page to split it.</div></div>`}
+        ${dnd && lay.panes.map((pn, i) => html`<div key=${"z" + i} class="nbj-dz" style=${area(i, 2)} onDragOver=${zoneOver(i)} onDragLeave=${(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setZone(null); }} onDrop=${zoneDrop(i)}>${zone && zone.pane === i && html`<i class=${"nbj-dzh " + zone.side}></i>`}</div>`)}</div>
+      <div class="nbj-pbody">${order.map((p) => { const i = paneIdx[p], on = lay.panes[i].cur === p;
+        return html`<div key=${sid + p} class="nbj-tab" style=${area(i, 2)} hidden=${!on} onPointerDownCapture=${() => { if (lay.act !== i) L((l) => ({ ...l, act: i })); }}>${content(p, on && i === lay.act)}</div>`; })}</div>
 </section></div>`;
 }
 

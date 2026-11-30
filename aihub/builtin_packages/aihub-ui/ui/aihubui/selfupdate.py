@@ -145,6 +145,8 @@ def act(what):
     Both ignore running chats/works: the user asked for it. -> '' or why nothing was started."""
     if not _ctl["restart"]:
         return "not available"
+    if what == "update" and os.environ.get("UI_SUITE") == "1":
+        return "AI Suite shares one copy of the UI: its admin updates it for everyone"
     if state["stage"] in ("updating", "restarting"):
         return "already in progress"
 

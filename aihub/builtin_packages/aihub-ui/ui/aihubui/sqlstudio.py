@@ -2,7 +2,10 @@
 
 Connections live in ~/.aihub/ui/sqlstudio.json WITHOUT secrets; the password / full URL sits in the encrypted box under `sqlconn:<id>`.
 A connection is {id, name, driver, host, port, user, database, options, url_masked, env, readonly}. `env` is a Python environment as in
-nodeenv ("" = the UI's Python, a managed env name, or a path): drivers are installed there from the Drivers tab."""
+nodeenv ("" = the UI's Python, a managed env name, or a path): drivers are installed there from the Drivers tab.
+
+Under AI Suite, SHARED connections ("sh-<id>", read-only, managed by the admin) come from the suite and every call on them goes to the suite's
+data door (AIHUB_SUITE_DATA_URL + token): the suite holds their login and checks each statement against the person's data layer."""
 import json
 import os
 import re
@@ -10,6 +13,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 from . import nodeenv, sampledb, store
@@ -111,15 +116,65 @@ def _public(c):
     r["url_masked"] = c.get("url_masked") or ""
     r["has_secret"] = bool(c.get("has_secret"))
     r["sample"] = c.get("id") == SAMPLE_ID
+    if c.get("shared"):
+        r.update(shared=True, layer=c.get("layer") or "")
     return r
 
 
+# ---------- AI Suite shared connections (read from the suite; the environment is read on use: forked servers get theirs after import)
+
+SHARED_PREFIX = "sh-"
+_shared = {"t": 0.0, "list": []}
+
+
+def _suite_data(path, body=None, timeout=30):
+    url, tok = os.environ.get("AIHUB_SUITE_DATA_URL", ""), os.environ.get("AIHUB_SUITE_DATA_TOKEN", "")
+    if not url or not tok:
+        raise OSError("not under AI Suite")
+    req = urllib.request.Request(url + path, data=json.dumps(body).encode("utf-8") if body is not None else None, method="POST" if body is not None else "GET",
+                                 headers={"Authorization": "token " + tok, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read() or b"{}")
+        except ValueError:
+            return {"ok": False, "error": "AI Suite answered %s" % e.code}
+
+
+def shared():
+    """The suite's shared connections this person may read (cached 15 s; the last good list when the suite does not answer)."""
+    if not os.environ.get("AIHUB_SUITE_DATA_URL"):
+        return []
+    if time.time() - _shared["t"] < 15:
+        return _shared["list"]
+    try:
+        cons = _suite_data("connections", timeout=10).get("connections") or []
+        _shared["list"] = [{"id": str(c["id"]), "name": str(c.get("name") or c["id"]), "driver": str(c.get("driver") or ""), "host": "", "port": "", "user": "",
+                            "database": "", "options": "", "env": "", "readonly": True, "url_masked": "", "has_secret": True, "shared": True,
+                            "layer": str(c.get("layer") or "")} for c in cons if isinstance(c, dict) and str(c.get("id", "")).startswith(SHARED_PREFIX)]
+    except (OSError, ValueError, KeyError):
+        pass
+    _shared["t"] = time.time()
+    return _shared["list"]
+
+
+def is_shared(cid):
+    return str(cid or "").startswith(SHARED_PREFIX)
+
+
+def _all():
+    """Own connections and the suite's shared ones (read paths only: saving uses _load / _save)."""
+    return _load()["connections"] + shared()
+
+
 def connections():
-    return [_public(c) for c in _load()["connections"]]
+    return [_public(c) for c in _all()]
 
 
 def get(cid):
-    return next((c for c in _load()["connections"] if c.get("id") == cid), None)
+    return next((c for c in _all() if c.get("id") == cid), None)
 
 
 def save(box, b):
@@ -141,6 +196,8 @@ def save(box, b):
         except Exception as e:
             raise ValueError(str(e))
     cid = str(b.get("id") or "")
+    if is_shared(cid):
+        raise ValueError("This connection is shared by the AI Suite admin: it cannot be changed here.")
     with _lock:
         d = _load()
         cur = next((c for c in d["connections"] if c.get("id") == cid), None) if cid else None
@@ -184,6 +241,8 @@ def save(box, b):
 
 
 def delete(box, cid):
+    if is_shared(cid):
+        raise ValueError("This connection is shared by the AI Suite admin: it cannot be deleted here.")
     with _lock:
         d = _load()
         n = len(d["connections"])
@@ -221,6 +280,8 @@ def _python(env):
 
 def call(box, cid, req, timeout=120, rid=None):
     """Run one runner action for saved connection CID (or an unsaved login in req['conn_fields']). -> dict. Raises ValueError for setup problems."""
+    if is_shared(cid) and not req.get("login"):
+        return _shared_call(cid, req, timeout, rid)
     c = get(cid) if cid else None
     if c is None and not req.get("login"):
         raise ValueError("Pick a connection first.")
@@ -288,12 +349,25 @@ def call(box, cid, req, timeout=120, rid=None):
         return {"ok": False, "error": err[-800:]}
 
 
+def _shared_call(cid, req, timeout, rid):
+    req = {k: v for k, v in req.items() if k not in ("conn", "login", "force_ro")}
+    try:
+        return _suite_data("call", {"id": cid, "req": req, "timeout": timeout, "rid": rid or ""}, timeout + 15)
+    except (OSError, ValueError) as e:
+        return {"ok": False, "error": "AI Suite's shared data did not answer: %s" % e}
+
+
 def cancel(rid):
     with _lock:
         p = RUNS.get(rid)
     if p and p.poll() is None:
         p.terminate()
         return True
+    if os.environ.get("AIHUB_SUITE_DATA_URL") and rid:
+        try:
+            return bool(_suite_data("cancel", {"rid": rid}, 10).get("ok"))
+        except (OSError, ValueError):
+            return False
     return False
 
 
@@ -441,7 +515,7 @@ def bind(box):
 
 def resolve(ref):
     """A connection by id, exact name or unique name prefix (case-insensitive) -> its record, or raises ValueError listing what exists."""
-    cons = _load()["connections"]
+    cons = _all()
     ref = str(ref or "").strip()
     if not ref and len(cons) == 1:
         return cons[0]
@@ -467,7 +541,8 @@ def digest(box, cid, schema="", table="", fresh=False):
 
 
 def _fmt_digest(c, r, tables_only=False):
-    head = "## %s  [id %s · %s%s]" % (c.get("name"), c.get("id"), c.get("driver"), " · read-only" if c.get("readonly") else "")
+    head = "## %s  [id %s · %s%s%s]" % (c.get("name"), c.get("id"), c.get("driver"), " · read-only" if c.get("readonly") else "",
+                                         " · shared by AI Suite, layer %s: masked columns show masked values" % c.get("layer") if c.get("shared") else "")
     if not r.get("ok"):
         return head + "\n(schema unavailable: %s)" % str(r.get("error") or "unknown error")[:200]
     L = [head + (" schema %s" % r["schema"] if r.get("schema") else "")]
@@ -488,7 +563,7 @@ def _fmt_digest(c, r, tables_only=False):
 
 def ai_context(box, refs=None, schema="", table="", budget=24000):
     """Text for a model: every named connection (default: all saved) with its tables and columns. Connections are read in parallel."""
-    cons = [resolve(r) for r in refs] if refs else list(_load()["connections"])
+    cons = [resolve(r) for r in refs] if refs else list(_all())
     if not cons:
         return "No SQL connections are saved yet. The user adds one in Data Studio (Connections tab)."
     res = {}
@@ -716,7 +791,7 @@ def ask_agent(box, ask, conn="", sql="", error="", others=None, model=""):
     cur = resolve(conn) if conn else None
     cons = ([cur] if cur else []) + [resolve(o) for o in (others or []) if not cur or resolve(o)["id"] != cur["id"]]
     if not cons:
-        cons = list(_load()["connections"])
+        cons = list(_all())
         cur = cons[0] if len(cons) == 1 else None
     if not cons:
         raise ValueError("Add a connection first.")
@@ -830,13 +905,13 @@ def slug(name):
 
 def mention_name(c):
     """The word after `@data:` the menu inserts for a connection: its name as a slug, or its id when two connections share the slug."""
-    same = [x for x in _load()["connections"] if slug(x.get("name")) == slug(c.get("name"))]
+    same = [x for x in _all() if slug(x.get("name")) == slug(c.get("name"))]
     return slug(c.get("name")) if len(same) == 1 else c["id"]
 
 
 def mentioned(text):
     """Connections named by @data: tokens in TEXT (id, name slug or exact name), at most 3, unknown ones skipped."""
-    out, cons = [], _load()["connections"]
+    out, cons = [], _all()
     for tok in dict.fromkeys(m.rstrip(".,;:)") for m in DATA_MENTION.findall(text or "")):
         low = tok.lower()
         hit = [c for c in cons if c.get("id") == tok] or [c for c in cons if slug(c.get("name")) == low] or [c for c in cons if str(c.get("name", "")).lower() == low]

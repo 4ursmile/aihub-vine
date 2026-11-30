@@ -903,6 +903,31 @@ def parse_schedule(text):
     return "cron", sets + [not f[2].startswith("*"), not f[4].startswith("*")]
 
 
+SCHEDULE_FILE = "schedule.json"
+CRON_LOOKAHEAD = 8                       # days cron_next looks ahead; nothing in that window: ask again then
+
+
+def cron_next(sets, after, days=CRON_LOOKAHEAD):
+    """The first minute after AFTER (naive local datetime) that cron SETS is due, within DAYS days, or None."""
+    mi, hr, dom, mon, dow, dom_star_not, dow_star_not = sets
+    start = after.replace(second=0, microsecond=0) + datetime.timedelta(minutes=1)
+    day0 = start.replace(hour=0, minute=0)
+    hours, mins = sorted(hr), sorted(mi)
+    for i in range(days + 1):
+        d = day0 + datetime.timedelta(days=i)
+        if d.month not in mon:
+            continue
+        d_ok, w_ok = d.day in dom, ((d.weekday() + 1) % 7) in dow
+        if not ((d_ok or w_ok) if (dom_star_not and dow_star_not) else (d_ok and w_ok)):
+            continue
+        for h in hours:
+            for m in mins:
+                t = d.replace(hour=h, minute=m)
+                if t >= start:
+                    return t
+    return None
+
+
 def cron_due(sets, dt):
     mi, hr, dom, mon, dow, dom_star_not, dow_star_not = sets
     if dt.minute not in mi or dt.hour not in hr or dt.month not in mon:
@@ -2475,10 +2500,14 @@ class Engine:
     """Runs works, fires cron triggers, supervises package trigger processes. One thread per work executes its runs in order.
     SCHEDULE: also fire cron / package triggers, but only while this process holds the scheduler Lease (WHO names it: ui | serve)."""
 
-    def __init__(self, box, schedule=True, who="ui"):
+    def __init__(self, box, schedule=True, who="ui", triggers=True):
         self.box = box
         self.schedule = schedule
+        self.triggers = triggers               # False: cron / interval only, no package trigger processes (AI Suite's one-shot works pool)
         self.lease = Lease(who) if schedule else None
+        self.persist = bool(schedule) and os.environ.get("UI_SUITE") == "1"     # AI Suite: when each trigger fired / fires next, on disk (schedule.json)
+        self.next = {}
+        self._sched = {"mt": None, "doc": None}
         self.scheduling = False
         self.queues = {}
         self.running = 0                       # runs executing now (the UI waits for 0 before it restarts for an update)
@@ -3006,7 +3035,9 @@ class Engine:
 
     def _sync(self):
         now = datetime.datetime.now()
-        wanted, cat = {}, None
+        wanted, cat, nxt = {}, None, {}
+        if self.persist:
+            self._load_sched()
         metas = store.works()
         ids = {m["id"] for m in metas}
         with self.lock:                                                     # a deleted work: its queue thread ends, its timers are forgotten
@@ -3025,6 +3056,10 @@ class Engine:
                 t = n.get("type")
                 if t == "start.cron":
                     self._cron(w, n, now)
+                    if self.persist:
+                        nx = self._next_of(w, n, now)
+                        if nx:
+                            nxt[(w["id"], n["id"])] = nx
                 elif isinstance(t, str) and t.startswith("pkg:"):          # only a package trigger needs the catalogue (it runs the CLI)
                     cat = cat if cat is not None else catalogue()
                     if t in cat and cat[t].get("run") and cat[t]["kind"] == "trigger":
@@ -3032,9 +3067,13 @@ class Engine:
         for key in list(self.procs):
             if key not in wanted:
                 self._kill(key)
+        live = 0
         for key, (w, n, spec) in wanted.items():
             if credential_problem(n, spec):                                # no set to start it with: not started (the editor shows why)
                 self._kill(key)
+                continue
+            live += 1
+            if not self.triggers:
                 continue
             cfg = with_secrets(w["id"], n, spec, self.box)
             sig = hashlib.sha256(json.dumps([cfg, spec["run"]], sort_keys=True).encode()).hexdigest()
@@ -3045,6 +3084,66 @@ class Engine:
             if not cur or (cur["p"].poll() is not None and time.time() >= cur["retry"]):
                 fails = 0 if not cur else 0 if time.time() - cur["t0"] > 300 else cur["fails"] + 1       # lived 5 min: not a crash loop
                 self._spawn(key, w, n, spec, cfg, sig, fails)
+        if self.persist:
+            self.next = nxt
+            self._save_sched(live > 0)
+
+    # -- AI Suite: schedule.json lets the suite run this person's due works (works pool) while their page server is stopped
+    def _sched_path(self):
+        return os.path.join(store.ui_dir(), SCHEDULE_FILE)
+
+    def _load_sched(self):
+        """Take over what another process (the page server, the pool) fired last, so a restart never fires twice or forgets an interval."""
+        p = self._sched_path()
+        try:
+            mt = os.stat(p).st_mtime_ns
+        except OSError:
+            return
+        if mt == self._sched["mt"]:
+            return
+        d = store._read(p, None)
+        self._sched["mt"] = mt
+        if not isinstance(d, dict) or d.get("pid") == os.getpid():
+            return
+        for k, v in (d.get("fired") or {}).items():
+            a, _, b = str(k).partition("/")
+            if a and b and isinstance(v, (int, float, str)):
+                self.fired[(a, b)] = v
+        for k, v in (d.get("next") or {}).items():
+            a, _, b = str(k).partition("/")
+            if a and b and isinstance(v, list) and len(v) == 2:
+                self.next.setdefault((a, b), v)
+
+    def _next_of(self, w, n, now):
+        """-> [epoch, cron minute or ''] when this trigger fires next."""
+        try:
+            kind, spec = parse_schedule((n.get("config") or {}).get("schedule", ""))
+        except ValueError:
+            return None
+        key = (w["id"], n["id"])
+        if kind == "every":
+            last = self.fired.get(key)
+            return [(last if isinstance(last, (int, float)) else time.time()) + spec, ""]
+        t = cron_next(spec, now)
+        return [t.timestamp(), t.strftime("%Y%m%d%H%M")] if t else [time.time() + CRON_LOOKAHEAD * 86400, ""]
+
+    def _save_sched(self, triggers):
+        doc = {"v": 1, "fired": {"%s/%s" % k: v for k, v in self.fired.items()}, "next": {"%s/%s" % k: v for k, v in self.next.items()},
+               "due": min((v[0] for v in self.next.values()), default=None), "triggers": bool(triggers)}
+        if doc == self._sched["doc"]:
+            return
+        self._sched["doc"] = dict(doc)
+        doc.update(pid=os.getpid(), who=self.lease.who if self.lease else "", at=time.time())
+        try:
+            store._write(self._sched_path(), doc, compact=True)
+            self._sched["mt"] = os.stat(self._sched_path()).st_mtime_ns
+        except OSError:
+            pass
+
+    def idle(self):
+        """Nothing queued or running (the one-shot works pool exits then)."""
+        with self.lock:
+            return self.running == 0 and all(q.empty() for q in self.queues.values())
 
     def status(self, wid):
         """{node id: {running, exit, fails, stderr}} of a work's trigger processes (the last 20 stderr lines), for the page."""
@@ -3063,14 +3162,21 @@ class Engine:
             return
         key = (w["id"], n["id"])
         if kind == "every":
-            last = self.fired.setdefault(key, time.time())
+            last = self.fired.get(key)
+            if not isinstance(last, (int, float)):                          # new, or it was a cron schedule before
+                last = self.fired[key] = time.time()
             if time.time() - last >= spec:
                 self.fired[key] = time.time()
                 self.fire(w, n, {"text": cfg.get("text") or "scheduled run"}, "schedule")
         else:
             minute = now.strftime("%Y%m%d%H%M")
-            if self.fired.get(key) != minute and cron_due(spec, now):
-                self.fired[key] = minute
+            due = minute if cron_due(spec, now) else ""
+            if not due and self.persist:                                       # came due while nothing scheduled (page server stopped, pool busy): once, now
+                nx = self.next.get(key)
+                if nx and nx[1] and 0 <= time.time() - nx[0] < 86400:
+                    due = nx[1]
+            if due and self.fired.get(key) != due:
+                self.fired[key] = due
                 self.fire(w, n, {"text": cfg.get("text") or "scheduled run"}, "schedule")
 
     def _spawn(self, key, w, n, spec, cfg, sig, fails):

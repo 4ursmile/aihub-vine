@@ -182,16 +182,23 @@ function ConnForm({ init, envs, ui, api, post, close, saved, onOpen, onDelete })
       ${f.id && html`<button class="btn bad" onClick=${() => onDelete(f)}>${Ic("trash", 13)} Delete</button>`}<button class="btn" onClick=${close}>Revert</button><button class="btn acc" disabled=${busy || !f.name.trim()} onClick=${save}>Save</button></div></div>`;
 }
 
+// a connection the AI Suite admin shares: no login here, read through a data layer
+function SharedInfo({ c, onOpen }) {
+  return html`<div class="ms-edit"><div class="ms-hd"><h3 class="grow">${c.name}</h3><button class="btn sm acc" onClick=${() => onOpen(c.id)}>${Ic("play", 12)} Open in Studio</button></div>
+    <div class="ms-sec"><h4>Shared by AI Suite</h4><p class="mute" style="margin:0;max-width:62ch">The AI Suite admin keeps this connection and its login. You read it through the <b>${c.layer || "?"}</b> layer:
+      you see the tables and columns it allows, some columns may show masked values, and only reading statements (SELECT / WITH) run. Ask the admin for more access.</p></div></div>`;
+}
+
 function Connections({ conns, envs, ui, api, post, reload, openStudio, edit, setEdit }) {
   const cur = edit || conns[0] || null, isNew = cur && !cur.id;
-  const sub = (c) => (c.driver === "other" || (c.driver === "mongodb" && c.url_masked && !c.host) ? c.url_masked || "URL" : FILE_DB.includes(c.driver) ? c.database || "in memory" : (c.host || "?") + (c.port ? ":" + c.port : "") + (c.database ? "/" + c.database : ""));
+  const sub = (c) => c.shared ? "shared by AI Suite · " + (c.layer || "") : (c.driver === "other" || (c.driver === "mongodb" && c.url_masked && !c.host) ? c.url_masked || "URL" : FILE_DB.includes(c.driver) ? c.database || "in memory" : (c.host || "?") + (c.port ? ":" + c.port : "") + (c.database ? "/" + c.database : ""));
   const restoreSample = guard(async () => { await post("sql/sample", {}); reload(); toast("Sample data is back"); });
   const del = guard(async (c) => { if (await confirmBox({ title: "Delete " + c.name + "?", text: "The saved password is removed too.", ok: "Delete", danger: true })) { await post("sql/delete", { id: c.id }); setEdit(null); reload(); } });
   return html`<div class="sq-pane"><div class="ms"><div class="ms-list ms-panel"><div class="ms-ph"><b>Connections</b><span>${conns.length}</span></div>
       ${conns.map((c) => html`<button key=${c.id} class=${"nbj-srow" + (cur && cur.id === c.id ? " on" : "")} onClick=${() => setEdit(c)}><${DbIcon} k=${c.driver} size=${20}/><span class="nbj-fn"><span class="sq-ell">${c.name}</span><small>${DRIVER_LABEL[c.driver] || c.driver} · ${c.sample ? "built-in sample, varied tables for every chart" : sub(c)}</small></span>${c.readonly ? Ic("eye", 12) : ""}</button>`)}
       ${!conns.some((c) => c.sample) && html`<button class="btn sm ms-add" title="Bring back the built-in SQLite database with example tables for every chart type" onClick=${restoreSample}>${Ic("sparkles", 13)} Restore sample data</button>`}
       <button class=${"btn ms-add" + (isNew ? " on" : "")} onClick=${() => setEdit({})}>${Ic("plus", 14)} New connection</button><p class="mute small ms-note">Passwords are stored encrypted on this machine and never sent back to the browser.</p></div>
-      ${cur ? html`<${ConnForm} key=${cur.id || "new"} init=${cur} envs=${envs} ui=${ui} api=${api} post=${post} onOpen=${openStudio} onDelete=${del} close=${() => setEdit(null)} saved=${(c) => { setEdit(c); reload(); toast("Saved " + c.name); }}/>`
+      ${cur && cur.shared ? html`<${SharedInfo} key=${cur.id} c=${cur} onOpen=${openStudio}/>` : cur ? html`<${ConnForm} key=${cur.id || "new"} init=${cur} envs=${envs} ui=${ui} api=${api} post=${post} onOpen=${openStudio} onDelete=${del} close=${() => setEdit(null)} saved=${(c) => { setEdit(c); reload(); toast("Saved " + c.name); }}/>`
       : html`<div class="ms-empty">${Ic("database", 34)}<h3>Connect your first database</h3><p style="margin:0;max-width:46ch">PostgreSQL, MySQL, SQL Server, Oracle, Trino, SQLite, DuckDB, MongoDB, or anything SQLAlchemy reaches with a URL.</p><button class="btn acc" onClick=${() => setEdit({})}>${Ic("plus", 14)} New connection</button></div>`}</div></div>`;
 }
 
@@ -277,7 +284,7 @@ function AskAi({ conns, conn, tab, res, post, apply }) {
       ${others.length > 0 && html`<div class="sq-hw"><button class="btn sm" title="Let the AI also see the schemas of other connections" onClick=${() => setPick(!pick)} aria-expanded=${pick}>${Ic("database", 13)} ${more.length ? "+" + more.length : "Context"}</button>
         ${pick && html`<div class="sq-hist"><div class="row sq-hh"><b class="grow">Also give the AI the schema of</b></div>${others.map((c) => html`<label class="sq-hi"><span><input type="checkbox" checked=${more.includes(c.id)} onChange=${() => setMore((m) => m.includes(c.id) ? m.filter((x) => x !== c.id) : [...m, c.id])}/> ${c.name}</span></label>`)}</div>`}</div>`}
       <${Seg} value=${mode} onChange=${setMode} items=${[{ id: "fast", label: "Fast", icon: "bolt" }, { id: "agentic", label: "Agent", icon: "search" }]}/>
-      <button class="btn acc" disabled=${busy || !conn} title=${mode === "agentic" ? "Explores the data source step by step (tables, columns, real values), then writes the query" : "One shot with the schemas as context"} onClick=${() => go(false)}>${busy ? html`<i class="spin"></i>` : Ic("sparkles", 13)} ${mode === "agentic" ? "Explore & generate" : "Generate"}</button>
+      <button class="btn" disabled=${busy || !conn} title=${mode === "agentic" ? "Explores the data source step by step (tables, columns, real values), then writes the query" : "One shot with the schemas as context"} onClick=${() => go(false)}>${busy ? html`<i class="spin"></i>` : Ic("sparkles", 13)} ${mode === "agentic" ? "Explore & generate" : "Generate"}</button>
       ${failed && html`<button class="btn" disabled=${busy} title="Send the error and the SQL to the AI" onClick=${() => go(true)}>${Ic("bolt", 13)} Fix error</button>`}</div>
     ${busy && mode === "agentic" && html`<div class="mute small sq-ainote"><i class="spin"></i> Exploring the data source step by step. This can take a minute…</div>`}
     ${steps.length > 0 && html`<details class="sq-steps" open=${steps.length < 8}><summary>${Ic("search", 13)} Explored in ${steps.length} step${steps.length === 1 ? "" : "s"}</summary>

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Data Studio runner: one JSON request on stdin, one JSON answer (last stdout line). Runs in the connection's Python environment so the
-drivers installed there are found. Actions: test, tables, columns, digest, query, import. Never prints the password; secrets only live in memory."""
+drivers installed there are found. Actions: test, tables, columns, digest, query, import, catalog (every table and column, for the AI Suite catalog sheet). Never prints the password;
+secrets only live in memory. A request with a `layer` (AI Suite shared connections) runs every statement through datalayer.secure_script() first:
+the database only ever sees the checked, rewritten statement. A SQLite file works without SQLAlchemy (stdlib sqlite3) for everything but import."""
+import hashlib
 import json
 import os
 import re
@@ -19,6 +22,43 @@ if sys.prefix == getattr(sys, "base_prefix", sys.prefix):
             site.addsitedir(_us)
     except Exception:
         pass
+
+
+def _datalayer():
+    """aihubui/datalayer.py, loaded by path: this folder is not put on sys.path (its module names could shadow a driver's imports)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("aihub_datalayer", os.path.join(HERE, "datalayer.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def secured(dialect, req, dcat, dsch, cols_of):
+    """The statements of req['sql'] as the layer lets them run (answers and exits when the layer refuses)."""
+    dl = _datalayer()
+    who = req.get("who") if isinstance(req.get("who"), dict) else {}
+    try:
+        return dl.secure_script(str(req.get("sql") or ""), dialect, dl.Layer(req.get("layer") or {}, str(req.get("layer_name") or "")),
+                                {"default_catalog": dcat, "default_schema": dsch, "columns_of": cols_of, "user": who.get("user") or "",
+                                 "groups": who.get("groups") or [], "salt": str(req.get("salt") or ""), "functions": req.get("functions") or []})
+    except dl.Denied as e:
+        out(ok=False, error="Data layer: %s." % e, denied=True)
+
+
+def md5_udf(salt):
+    return lambda v: None if v is None else hashlib.md5((salt + str(v)).encode("utf-8")).hexdigest()
+
+
+def default_catalog(eng, cat):
+    """The catalog an unqualified table is read from (what the layer's catalog rules are checked against)."""
+    d = eng.dialect.name
+    if d == "sqlite":
+        return ""
+    if d in ("mysql", "mariadb"):
+        return cat or ""
+    if d == "bigquery":
+        return str(eng.url.host or "")
+    return str(eng.url.database or "").split("/")[0]
 
 
 def out(**k):
@@ -270,6 +310,105 @@ def import_rows(sa, eng, req):
     return {"rows": n, "table": name, "created": mode != "append"}
 
 
+def lite(act, req, c, ad):
+    """A SQLite file with only the standard library (no SQLAlchemy in this Python): test, tables, columns, digest, catalog, query."""
+    import sqlite3
+    import urllib.parse
+    path, u = str(c.get("database") or ""), str(c.get("url") or "")
+    if u.startswith("sqlite:///"):
+        path = u[len("sqlite:///"):]
+    if not path:
+        out(ok=False, error="Set the database file of this SQLite connection.")
+    t0 = time.time()
+    ro = bool(req.get("readonly")) or req.get("layer") is not None or act != "query"
+    try:
+        cn = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(os.path.abspath(path)), uri=True) if ro else sqlite3.connect(path)
+    except sqlite3.Error as e:
+        out(ok=False, error="cannot open %s: %s" % (path, e))
+    if ro:
+        cn.execute("PRAGMA query_only = ON")
+    cn.create_function("aihub_md5", 1, md5_udf(str(req.get("salt") or "")))
+    qi = lambda n: '"%s"' % str(n).replace('"', '""')
+
+    def tabs():
+        return sorted(((str(r[0]), "view" if r[1] == "view" else "table") for r in
+                       cn.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'")), key=lambda t: t[0].lower())
+
+    def cols(t):
+        return [{"name": r[1], "type": r[2] or "", "null": not r[3], "pk": bool(r[5])} for r in cn.execute("PRAGMA table_info(%s)" % qi(t))]
+    try:
+        if act == "test":
+            out(ok=True, dialect="sqlite", server=sqlite3.sqlite_version, sqlglot=_datalayer().sqlglot_version(), ms=int((time.time() - t0) * 1000))
+        if act == "tables":
+            if str(req.get("schema") or "main") != "main":
+                out(ok=True, schemas=["main"], schema=req.get("schema"), tables=[], more=False, dcat="", dschema=req.get("schema"))
+            t = [{"name": n, "kind": k} for n, k in tabs()]
+            out(ok=True, schemas=["main"], schema="main", tables=t[:2000], more=len(t) > 2000, catalogs=None, catalog=None, dcat="", dschema="main")
+        if act == "columns":
+            out(ok=True, columns=cols(str(req.get("table") or "")), schema="main", table=str(req.get("table") or ""), dcat="")
+        if act == "digest":
+            max_t, max_c, want = int(req.get("max_tables") or 60), int(req.get("max_columns") or 40), str(req.get("table") or "").lower()
+            names = [t for t in tabs() if not want or want in t[0].lower()]
+            out_t = []
+            for n, kind in names[:max_t]:
+                cs = cols(n)
+                fks = {}
+                for r in cn.execute("PRAGMA foreign_key_list(%s)" % qi(n)):
+                    f = fks.setdefault(r[0], {"cols": [], "to": r[2], "to_cols": []})
+                    f["cols"].append(r[3])
+                    f["to_cols"].append(r[4])
+                out_t.append({"name": n, "kind": kind, "columns": [{"name": x["name"], "type": x["type"], "pk": x["pk"]} for x in cs[:max_c]],
+                              "more_columns": max(0, len(cs) - max_c), "fks": list(fks.values())[:12]})
+            out(ok=True, dialect="sqlite", schemas=["main"], schema="main", tables=out_t, total=len(names), dcat="", dschema="main",
+                ms=int((time.time() - t0) * 1000))
+        if act == "catalog":
+            rows = []
+            for n, kind in tabs():
+                cs = cols(n)
+                rows += [["", "main", n, kind, x["name"], x["type"]] for x in cs] or [["", "main", n, kind, "", ""]]
+            out(ok=True, catalog="", rows=rows, truncated=False, ms=int((time.time() - t0) * 1000))
+        if act == "query":
+            limit = max(1, min(int(req.get("limit") or 1000), 50000))
+            cache = {}
+
+            def cols_of(cat, sch, t):
+                if cat or str(sch or "main").lower() != "main":
+                    return None
+                if t not in cache:
+                    cache[t] = [x["name"] for x in cols(t)] or None
+                return cache[t]
+            layered = req.get("layer") is not None
+            stmts = secured("sqlite", req, "", str(req.get("schema") or "main"), cols_of) if layered else split(str(req.get("sql") or ""))
+            if not stmts:
+                out(ok=False, error="Write a statement first.")
+            params = req.get("params") if isinstance(req.get("params"), dict) else {}
+            res, done = {"columns": [], "rows": [], "rowcount": None, "truncated": False}, 0
+            for st in stmts:
+                if (req.get("readonly") or layered) and not ad.is_query(st):
+                    out(ok=False, error="This connection is read-only: only SELECT / WITH / SHOW / EXPLAIN style statements run.")
+                names = {n for _, _, n in param_spans(st)}
+                missing = sorted(names - set(params)) if req.get("strict") else []
+                if missing:
+                    out(ok=False, error="Parameter without a value: " + ", ".join(":" + m for m in missing))
+                cur = cn.execute(st, {n: params.get(n) for n in names}) if names else cn.execute(st)
+                done += 1
+                if cur.description:
+                    rows = cur.fetchmany(limit + 1)
+                    res = {"columns": [d[0] for d in cur.description], "rows": [[cell(v) for v in row] for row in rows[:limit]], "rowcount": None,
+                           "truncated": len(rows) > limit}
+                else:
+                    res = {"columns": [], "rows": [], "rowcount": cur.rowcount, "truncated": False}
+                if not ro:
+                    cn.commit()
+            extra = {"secured": stmts} if layered and req.get("show_sql") else {}
+            out(ok=True, statements=done, ms=int((time.time() - t0) * 1000), **dict(res, **extra))
+        out(ok=False, error="unknown action")
+    except SystemExit:
+        raise
+    except Exception as e:
+        out(ok=False, error=str(e)[:1500], ms=int((time.time() - t0) * 1000))
+
+
 def main():
     req = json.loads(sys.stdin.read() or "{}")
     try:
@@ -281,6 +420,8 @@ def main():
         sys.path.insert(0, HERE)
         import mongorunner
         mongorunner.handle(act, req, c, out, ad)
+    if str(c.get("driver") or "") == "sqlite" and act != "import" and not ad.has("sqlalchemy"):
+        lite(act, req, c, ad)
     cat = str(req.get("catalog") or "").strip()
     if cat and act != "query" and str(c.get("driver") or "") == "trino" and not str(c.get("url") or "").strip():
         c = dict(c, database=cat)                                         # Trino: one connection per catalog, picked in the tree
@@ -297,6 +438,12 @@ def main():
     except Exception as e:
         out(ok=False, error=str(e)[:600])
     sa = ad.need("sqlalchemy")
+    layered = act == "query" and req.get("layer") is not None
+    if layered and eng.dialect.name == "sqlite":
+        @sa.event.listens_for(eng, "connect")
+        def _udf(dbapi_con, _rec):
+            dbapi_con.create_function("aihub_md5", 1, md5_udf(str(req.get("salt") or "")))
+    dcat = default_catalog(eng, cat)
     if eng.dialect.name == "mysql":
         # the Schema panel's pick: a login without a database (Doris / StarRocks / MySQL) fails "No database selected" on plain table names
         use_db = str(req.get("schema") or "").strip() if act == "query" and not eng.url.database else ""
@@ -315,7 +462,7 @@ def main():
                         ver = str(cn.exec_driver_sql("select sqlite_version()").scalar() or "")
                     except Exception:
                         pass
-            out(ok=True, dialect=eng.dialect.name, server=ver[:160], ms=int((time.time() - t0) * 1000))
+            out(ok=True, dialect=eng.dialect.name, server=ver[:160], sqlglot=_datalayer().sqlglot_version(), ms=int((time.time() - t0) * 1000))
         if act == "tables":
             catalogs, cur = None, cat
             if eng.dialect.name == "trino":                               # several catalogs behind one login: list them, no database needed
@@ -353,7 +500,7 @@ def main():
             except Exception:
                 pass
             tabs.sort(key=lambda t: t["name"].lower())
-            out(ok=True, schemas=schemas, schema=sch, tables=tabs[:2000], more=len(tabs) > 2000, catalogs=catalogs, catalog=cur)
+            out(ok=True, schemas=schemas, schema=sch, tables=tabs[:2000], more=len(tabs) > 2000, catalogs=catalogs, catalog=cur, dcat=dcat, dschema=sch)
         if act == "digest":
             # tables + columns + keys of one schema in ONE process: the data context an AI needs to write correct SQL (capped, time-boxed)
             insp = sa.inspect(eng)
@@ -388,10 +535,11 @@ def main():
                 except Exception as e:
                     t["error"] = str(e)[:120]
                 tabs.append(t)
-            out(ok=True, dialect=eng.dialect.name, schemas=schemas, schema=sch, tables=tabs, total=len(names), ms=int((time.time() - t0) * 1000))
+            out(ok=True, dialect=eng.dialect.name, schemas=schemas, schema=sch, tables=tabs, total=len(names), dcat=dcat, dschema=sch,
+                ms=int((time.time() - t0) * 1000))
         if act == "columns":
             insp = sa.inspect(eng)
-            sch, tb = req.get("schema") or None, str(req.get("table") or "")
+            sch, tb = req.get("schema") or getattr(insp, "default_schema_name", None) or None, str(req.get("table") or "")
             pk = set()
             try:
                 pk = set(insp.get_pk_constraint(tb, schema=sch).get("constrained_columns") or [])
@@ -399,11 +547,52 @@ def main():
                 pass
             cols = [{"name": x["name"], "type": str(x.get("type")), "null": bool(x.get("nullable", True)), "pk": x["name"] in pk}
                     for x in insp.get_columns(tb, schema=sch)]
-            out(ok=True, columns=cols)
+            out(ok=True, columns=cols, schema=sch, table=tb, dcat=dcat)
+        if act == "catalog":
+            # every table / view and column of the login (one catalog), for the AI Suite catalog sheet: capped and time-boxed
+            insp = sa.inspect(eng)
+            budget, cap = float(req.get("budget") or 240), int(req.get("max_columns") or 100000)
+            schemas = [str(req["schema"])] if req.get("schema") else user_schemas(list_schemas(eng, insp))
+            rows, trunc = [], False
+            for sch in schemas:
+                names = []
+                try:
+                    names = [(n, "table") for n in insp.get_table_names(schema=sch)]
+                    names += [(n, "view") for n in insp.get_view_names(schema=sch)]
+                except Exception:
+                    pass
+                for n, kind in sorted(names, key=lambda t: t[0].lower()):
+                    if time.time() - t0 > budget or len(rows) >= cap:
+                        trunc = True
+                        break
+                    try:
+                        cols = insp.get_columns(n, schema=sch)
+                    except Exception:
+                        cols = []
+                    rows += [[dcat, sch, n, kind, x["name"], str(x.get("type"))] for x in cols] or [[dcat, sch, n, kind, "", ""]]
+                if trunc:
+                    break
+            out(ok=True, catalog=dcat, rows=rows, truncated=trunc, ms=int((time.time() - t0) * 1000))
         if act == "query":
             limit = max(1, min(int(req.get("limit") or 1000), 50000))
-            ro = bool(req.get("readonly"))
-            stmts = split(str(req.get("sql") or ""))
+            ro = bool(req.get("readonly")) or layered
+            if layered:
+                insp = sa.inspect(eng)
+                dsch = str(req.get("schema") or "") or str(getattr(insp, "default_schema_name", None) or "") or (str(eng.url.database or "") if eng.dialect.name == "mysql" else "")
+                cache = {}
+
+                def cols_of(c_, s_, t_):
+                    if c_ and c_.lower() != (dcat or "").lower():
+                        return None
+                    if (s_, t_) not in cache:
+                        try:
+                            cache[(s_, t_)] = [x["name"] for x in insp.get_columns(t_, schema=s_ or None)] or None
+                        except Exception:
+                            cache[(s_, t_)] = None
+                    return cache[(s_, t_)]
+                stmts = secured(eng.dialect.name, req, dcat, dsch, cols_of)
+            else:
+                stmts = split(str(req.get("sql") or ""))
             if not stmts:
                 out(ok=False, error="Write a statement first.")
             res = {"columns": [], "rows": [], "rowcount": None, "truncated": False}
@@ -429,6 +618,8 @@ def main():
                         res = {"columns": [], "rows": [], "rowcount": r.rowcount, "truncated": False}
                     if not ro:
                         cn.commit()
+            if layered and req.get("show_sql"):
+                res["secured"] = stmts
             out(ok=True, statements=done, ms=int((time.time() - t0) * 1000), **res)
         if act == "import":
             out(ok=True, ms=int((time.time() - t0) * 1000), **import_rows(sa, eng, req))

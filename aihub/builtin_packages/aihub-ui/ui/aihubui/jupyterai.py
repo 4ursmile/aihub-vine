@@ -5,6 +5,7 @@ import re
 import atexit
 import hashlib
 import json
+import os
 import threading
 import time
 
@@ -276,3 +277,216 @@ def fix(box, code, error, lang, cells, kind="code", conn=""):
     text, used, _ = _ask(box, FIX, prompt, "fix", 4000)
     out, note = _code(text)
     return {"code": out, "note": note, "model": used}
+
+
+# ---------- notebook chat: a conversation next to one notebook that sees its cells (the focused one in full), the live variables and what runs,
+# and changes the notebook through fenced blocks the page applies (new cell, replace a cell, run). Sessions are kept per notebook with their history.
+NBCHAT = """You are the assistant inside a Jupyter notebook editor, a pair programmer working on THIS notebook with the user. Every message
+gives you the notebook as it is now: each cell with its id, number, type, source and a short view of its output or error, the focused cell
+(the one the user is on) in full, the kernel's live variables and which cells run. Answer briefly and concretely; use the real names.
+
+You can change the notebook. Write a fenced block whose info string says what to do; the editor applies it (the user may review first):
+```python cell=new after=<id>      a new code cell after cell <id> (no after= : after the focused cell, or at the end)
+```markdown cell=new after=<id>    a new text cell
+```python cell=<id>                replace the whole source of an existing cell
+```python cell=new run             add the word run to run the cell once it is written (also on cell=<id>)
+```run cell=<id>                   run an existing cell as it is (empty block)
+Ids are the short ids shown in the cell list (a number like 3 also works). Write complete cell sources, never a diff. One block per cell.
+Other fenced blocks (with no cell=) are only shown, never applied.
+
+When you run cells, their results come back to you in the next message as "Notebook result": read them, fix what failed (at most a few
+tries), and stop once the request is done; then say what you did in one or two sentences. Do not re-run cells that already worked.
+Never invent data, credentials or file paths. Prefer small steps: one cell per idea, outputs that show what was computed."""
+CHAT_MAX = 400                                       # sessions kept (oldest dropped)
+_chat_lock = threading.Lock()
+_CID = re.compile(r"^[a-f0-9]{12,32}$")
+
+
+def _chat_dir(*a):
+    return store.ui_dir("nbchat", *a)
+
+
+def _chat_index():
+    d = store._read(_chat_dir("index.json"), {})
+    return d if isinstance(d, dict) else {}
+
+
+def _chat_file(cid):
+    if not _CID.match(str(cid or "")):
+        raise ValueError("bad chat id")
+    return _chat_dir(cid + ".json")
+
+
+def _chat_load(cid):
+    d = store._read(_chat_file(cid), None)
+    if not isinstance(d, dict):
+        raise ValueError("no such chat")
+    if not isinstance(d.get("messages"), list):
+        d["messages"] = []
+    return d
+
+
+def _chat_save(d):
+    store._write(_chat_file(d["id"]), d, compact=True)
+    with _chat_lock:
+        ix = _chat_index()
+        ix[d["id"]] = {"server": d.get("server", ""), "path": d.get("path", ""), "title": d.get("title", ""), "updated": d.get("updated", 0), "n": len(d["messages"])}
+        if len(ix) > CHAT_MAX:
+            for old in sorted(ix, key=lambda k: ix[k].get("updated") or 0)[: len(ix) - CHAT_MAX]:
+                ix.pop(old, None)
+                try:
+                    os.remove(_chat_dir(old + ".json"))
+                except OSError:
+                    pass
+        store._write(_chat_dir("index.json"), ix, compact=True)
+
+
+def chat_op(op, b):
+    """list / get / delete / rename / mark (an applied block's state, so the history shows it)."""
+    server, path = str(b.get("server") or ""), str(b.get("path") or "")
+    if op == "list":
+        ix, every = _chat_index(), bool(b.get("all"))
+        rows = [dict(v, id=k) for k, v in ix.items() if every or (v.get("server") == server and v.get("path") == path)]
+        rows.sort(key=lambda r: -(r.get("updated") or 0))
+        return {"sessions": rows[:200]}
+    cid = str(b.get("id") or "")
+    if op == "get":
+        return {"session": _chat_load(cid)}
+    if op == "delete":
+        try:
+            os.remove(_chat_file(cid))
+        except OSError:
+            pass
+        with _chat_lock:
+            ix = _chat_index()
+            ix.pop(cid, None)
+            store._write(_chat_dir("index.json"), ix, compact=True)
+        return {"ok": True}
+    if op == "rename":
+        d = _chat_load(cid)
+        d["title"] = str(b.get("title") or "").strip()[:120] or d.get("title", "")
+        _chat_save(d)
+        return {"session": d}
+    if op == "mark":
+        d = _chat_load(cid)
+        try:
+            i, a = int(b.get("i")), str(int(b.get("a")))
+        except (TypeError, ValueError):
+            raise ValueError("bad mark")
+        if not 0 <= i < len(d["messages"]):
+            raise ValueError("bad mark")
+        st = str(b.get("state") or "")[:20]
+        d["messages"][i].setdefault("acts", {})[a] = st
+        _chat_save(d)
+        return {"ok": True}
+    raise ValueError("unknown chat op")
+
+
+def _nb_view(ctx, budget=16000):
+    """The notebook as the model sees it: the focused cell and its neighbours in full, far cells shortened until it fits the budget."""
+    cells = [c for c in (ctx.get("cells") or []) if isinstance(c, dict)][:600]
+    if not cells:
+        return "(the notebook is empty)"
+    focus = str(ctx.get("focus") or "")
+    fi = next((i for i, c in enumerate(cells) if str(c.get("id")) == focus), len(cells) - 1)
+
+    def text(c, level):
+        head = "[#%s id=%s] %s" % (c.get("n"), c.get("id"), c.get("type") or "code")
+        if c.get("ec") is not None:
+            head += " (ran [%s])" % c.get("ec")
+        if c.get("run"):
+            head += " (RUNNING)" if c.get("run") == "run" else " (waiting to run)"
+        if str(c.get("id")) == focus:
+            head += "  <- FOCUSED"
+        src = str(c.get("src") or "")
+        if level == 2:
+            body = src[:4000]
+        elif level == 1:
+            body = src[:1200] + ("\n…" if len(src) > 1200 else "")
+        else:
+            first = src.strip().split("\n")[0][:120] if src.strip() else ""
+            return head + (": " + first if first else ": (empty)") + (" [error]" if c.get("err") else "")
+        out = str(c.get("out") or "").strip()
+        err = jupyter.ANSI.sub("", str(c.get("err") or "")).strip()
+        t = head + "\n" + (body or "(empty)")
+        if err:
+            t += "\n# error:\n" + err[-(1500 if level == 2 else 400):]
+        elif out:
+            t += "\n# output:\n" + out[: (800 if level == 2 else 250)]
+        return t
+
+    levels = [2 if abs(i - fi) <= 1 else 1 if abs(i - fi) <= 6 else 0 for i in range(len(cells))]
+    parts = [text(c, levels[i]) for i, c in enumerate(cells)]
+    order = sorted(range(len(cells)), key=lambda i: -abs(i - fi))          # shorten the farthest first
+    size = sum(len(p) for p in parts)
+    for i in order:
+        if size <= budget:
+            break
+        if levels[i] > 0:
+            short = text(cells[i], 0)
+            size -= len(parts[i]) - len(short)
+            parts[i], levels[i] = short, 0
+    return "\n\n".join(parts)
+
+
+def _transcript(msgs, budget=20000):
+    out, size = [], 0
+    for m in reversed(msgs):
+        who = {"user": "User", "assistant": "Assistant", "result": "Notebook result"}.get(m.get("role"), "Note")
+        t = "%s: %s" % (who, str(m.get("text") or "")[:8000])
+        if size + len(t) > budget and out:
+            break
+        out.append(t)
+        size += len(t)
+    return "\n\n".join(reversed(out))
+
+
+def chat_send(box, b, ns=""):
+    """Add the user's message (or the results of the cells the assistant ran) and the assistant's reply. -> {session}."""
+    text, kind = str(b.get("text") or "").strip(), "result" if b.get("kind") == "result" else "user"
+    results = str(b.get("results") or "").strip()
+    if not text and not results:
+        raise ValueError("write a message")
+    cid, now = str(b.get("id") or ""), time.time()
+    if cid:
+        d = _chat_load(cid)
+    else:
+        d = {"id": hashlib.sha1(("%s|%s|%s|%s" % (b.get("server"), b.get("path"), now, os.urandom(8).hex())).encode()).hexdigest()[:20],
+             "server": str(b.get("server") or ""), "path": str(b.get("path") or ""), "title": "", "created": now, "messages": []}
+    if results:                                                            # what the user ran from the last reply's blocks
+        d["messages"].append({"role": "result", "text": results[:12000], "at": now})
+    if text:
+        m = {"role": kind, "text": text[:12000], "at": now}
+        if b.get("focus"):
+            m["focus"] = str(b.get("focus"))[:40]
+        d["messages"].append(m)
+    if not d.get("title"):
+        first = next((m["text"] for m in d["messages"] if m.get("role") == "user"), "")
+        d["title"] = re.sub(r"\s+", " ", first).strip()[:70] or "Notebook chat"
+    ctx = b.get("ctx") if isinstance(b.get("ctx"), dict) else {}
+    k = ctx.get("kernel") if isinstance(ctx.get("kernel"), dict) else {}
+    prompt = "# Notebook %s (kernel: %s, %s; language %s)\n\n# Cells\n%s\n\n%s# Conversation\n%s\n\nReply as the Assistant to the last message." % (
+        d.get("path") or "", k.get("name") or "?", k.get("state") or "?", ctx.get("lang") or "python", _nb_view(ctx),
+        ("# Live variables\n" + ns[:1500] + "\n\n") if ns else "", _transcript(d["messages"]))
+    try:
+        reply, used, _ = _ask(box, NBCHAT, prompt, "chat", 8000)
+    except RuntimeError as e:
+        d["updated"] = time.time()
+        _chat_save(d)                                                       # keep the question: Retry asks again
+        return {"session": d, "error": str(e)[:600]}
+    d["messages"].append({"role": "assistant", "text": reply.strip() or "(no answer)", "at": time.time(), "model": used})
+    d["updated"] = time.time()
+    _chat_save(d)
+    return {"session": d}
+
+
+def chat_retry(box, b, ns=""):
+    """Ask again for the last message (after a failed call, or for another answer): drops a trailing assistant reply."""
+    d = _chat_load(str(b.get("id") or ""))
+    while d["messages"] and d["messages"][-1].get("role") == "assistant":
+        d["messages"].pop()
+    if not d["messages"]:
+        raise ValueError("nothing to retry")
+    last = d["messages"].pop()
+    _chat_save(d)
+    return chat_send(box, dict(b, id=d["id"], text=last.get("text", ""), kind=last.get("role"), focus=last.get("focus", ""), results=""), ns)

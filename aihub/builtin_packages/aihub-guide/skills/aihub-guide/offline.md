@@ -123,6 +123,7 @@ aihub work enable W | disable W [--force]
 aihub work run W [--input name=value|name=@file] [--text T] [--node TRIGGER] [-q] [--timeout S] [--no-hub]   # one run here, live log; exit 0 = done, 1 otherwise; signed in: shown on the hub's Running page as work-W
 aihub work runs W [-n N] | logs W [RUN] [--node N]
 aihub work serve [--hooks PORT] | serve --bg    # fire cron + package triggers of enabled works (one process per machine: the UI or serve)
+aihub work tick                                  # fire the due cron / interval triggers once, wait for the runs, exit (AI Suite's works pool)
 aihub work cred list | kinds | template KIND | show SET | add --kind K --name N [--file F|-] | set SET [--name N] [--file F|-] | rm SET [-y]
 aihub work lib                                   # folder of aihub_vault + aihub_data for your own scripts (PYTHONPATH=$(aihub work lib))
 aihub work env list | check W | install W [--node N] [--env NAME]   # Python packages of its SQL / Spark / Python nodes (drivers, pandas, polars, pyspark): check, one-command install

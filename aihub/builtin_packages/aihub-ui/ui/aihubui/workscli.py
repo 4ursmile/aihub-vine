@@ -940,6 +940,24 @@ def cmd_serve(a):
     return 0
 
 
+def cmd_tick(a):
+    """AI Suite's works pool: fire the cron / interval triggers that are due (also one missed while nothing scheduled), wait for those runs, exit.
+    Starts no package trigger process (those need a process that stays: serve). Does nothing while another process (the page server) schedules."""
+    eng = W.Engine(box(), schedule=True, who="pool", triggers=False)
+    if not eng.lease.take():
+        h = eng.lease.holder() or {}
+        out("triggers fire in %s (pid %s): nothing to do" % (h.get("who"), h.get("pid")))
+        eng.shutdown()
+        return 0
+    eng.sync()
+    quiet = 0
+    while quiet < 3:                                                       # 3 quiet seconds in a row: every run it started has ended
+        time.sleep(1)
+        quiet = quiet + 1 if eng.idle() else 0
+    eng.shutdown()
+    return 0
+
+
 def cmd_lib(a):
     emit({"lib": W.LIB_DIR})
     if not JSON:
@@ -1007,6 +1025,7 @@ def parser():
     s.add_argument("--node", dest="node_id")
     s = sub.add_parser("serve", help="fire the triggers of the enabled works until stopped")
     s.add_argument("--hooks", type=int, default=0, help="also take webhooks on 127.0.0.1:PORT")
+    sub.add_parser("tick", help="fire the cron / interval triggers that are due, wait for their runs, exit (AI Suite's works pool)")
     s = sub.add_parser("cred", help="credential sets: list | kinds | template KIND | show | add | set | rm")
     s.add_argument("action")
     s.add_argument("ref", nargs="?")
@@ -1037,7 +1056,7 @@ def main(argv):
         return 0
     fn = {"list": cmd_list, "show": cmd_show, "pull": cmd_pull, "import": cmd_import, "export": cmd_export, "setup": cmd_setup, "set": cmd_set,
           "enable": lambda a: cmd_enable(a, True), "disable": lambda a: cmd_enable(a, False), "rm": cmd_rm, "run": cmd_run, "runs": cmd_runs,
-          "logs": cmd_logs, "serve": cmd_serve, "cred": cmd_cred, "lib": cmd_lib, "env": cmd_env}[a.cmd]
+          "logs": cmd_logs, "serve": cmd_serve, "tick": cmd_tick, "cred": cmd_cred, "lib": cmd_lib, "env": cmd_env}[a.cmd]
     try:
         return fn(a)
     except Fail as e:

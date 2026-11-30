@@ -35,7 +35,7 @@ MAX_FRAME_B64 = 8 * 1024 * 1024
 _lock = threading.Lock()
 LOCAL = {}                                         # server id -> {p, port, token}
 CH = {}                                            # (server id, "k"|"t", kernel id / terminal name) -> Channel
-SETTINGS = {"suggest": {"on": True, "model": "haiku", "delay": 900}, "write": {"model": ""}, "fix": {"model": ""}}
+SETTINGS = {"suggest": {"on": True, "model": "haiku", "delay": 900}, "write": {"model": ""}, "fix": {"model": ""}, "chat": {"model": ""}}
 
 
 class JError(Exception):
@@ -119,6 +119,7 @@ def _public(r):
     o = {k: r.get(k, "") for k in ("id", "name", "kind", "url", "user", "kernel", "env", "root")}
     o["verify"] = r.get("verify", True) is not False
     o["has_secret"] = bool(r.get("has_secret"))
+    o["managed"] = bool(r.get("managed"))                     # AI Suite's own entry: not editable, not removable
     if o["kind"] == "local":                                   # the folder on this machine its paths are relative to (Copy full path)
         try:
             o["abs_root"] = os.path.abspath(os.path.expanduser(r.get("root") or "") or store.ui_dir("notebooks"))
@@ -127,9 +128,28 @@ def _public(r):
     return o
 
 
+SUITE_ID = "suite"
+
+
+def _suite_rec():
+    """Under AI Suite with Jupyter Server installed: the person's own Jupyter (started by the suite on first use, stopped when idle), listed first.
+    Built from the environment on every call, never saved: the address and key change with each suite start."""
+    url = os.environ.get("AIHUB_SUITE_JUPYTER_URL", "").strip()
+    if not url or not os.environ.get("AIHUB_SUITE_JUPYTER_TOKEN"):
+        return None
+    return {"id": SUITE_ID, "name": "My Jupyter", "kind": "server", "url": url.rstrip("/"), "user": os.environ.get("AIHUB_SUITE_USER", ""),
+            "kernel": "", "env": "", "root": "", "verify": True, "has_secret": True, "managed": True}
+
+
+def _all():
+    ss = [s for s in _load()["servers"] if s.get("id") != SUITE_ID]
+    sr = _suite_rec()
+    return ([sr] if sr else []) + ss
+
+
 def servers():
     out = []
-    for r in _load()["servers"]:
+    for r in _all():
         o = _public(r)
         if r.get("kind") == "local":
             lc = LOCAL.get(r["id"])
@@ -140,7 +160,7 @@ def servers():
 
 def get(ref):
     """A saved server by id, exact name or unique name prefix. Raises ValueError listing what exists."""
-    ss, ref = _load()["servers"], str(ref or "").strip()
+    ss, ref = _all(), str(ref or "").strip()
     if not ref and len(ss) == 1:
         return ss[0]
     low = ref.lower()
@@ -151,6 +171,8 @@ def get(ref):
 
 
 def save(box, b):
+    if str(b.get("id") or "") == SUITE_ID and _suite_rec():
+        raise ValueError("This Jupyter server belongs to AI Suite and cannot be changed.")
     name = str(b.get("name") or "").strip()[:60]
     if not name:
         raise ValueError("Give the server a name.")
@@ -195,6 +217,8 @@ def save(box, b):
 
 
 def delete(box, sid):
+    if sid == SUITE_ID and _suite_rec():
+        raise ValueError("This Jupyter server belongs to AI Suite and cannot be removed.")
     with _lock:
         d = _load()
         n = len(d["servers"])
@@ -398,6 +422,8 @@ def conn(box, ref):
     """-> a ready Conn for the saved server REF (JupyterHub: the user's server is started when it is not running; local: started on demand)."""
     rec = get(ref)
     kind, tok = rec.get("kind"), box.get_all().get(SECRET + rec["id"], "") if box else ""
+    if rec.get("managed"):
+        tok = os.environ.get("AIHUB_SUITE_JUPYTER_TOKEN", "")
     verify = rec.get("verify", True) is not False
     if kind == "local":
         lc = local_start(rec)
@@ -833,8 +859,62 @@ def poll(c, kind, ident, after, wait):
     return {"events": [dict(v, n=s) if isinstance(v, dict) else {"n": s, "d": v} for s, v in items], "next": last, "closed": closed, "ch": ch.session}
 
 
-def term_new(c):
-    return http(c, "POST", "terminals", {})
+def term_new(c, cwd=""):
+    """A new terminal; CWD (relative to the server's top folder) starts it there (jupyter_server 2: `cwd` in the body; older servers ignore it)."""
+    cwd = str(cwd or "").strip().strip("/")
+    if cwd and (".." in cwd.split("/") or len(cwd) > 1000):
+        raise ValueError("bad folder")
+    return http(c, "POST", "terminals", {"cwd": cwd} if cwd else {})
+
+
+_root_cache = {}                                   # server id -> (time, absolute top folder)
+
+
+def root_dir(c, wait=2.5):
+    """The absolute folder the server's paths are relative to (Copy absolute path). A local server knows it; otherwise it is read from a live kernel:
+    its working folder is the top folder + the folder of its notebook. Silent (no history, no output). "" when no kernel can tell."""
+    rec = c.rec or {}
+    if rec.get("kind") == "local":
+        return _public(rec).get("abs_root", "")
+    hit = _root_cache.get(c.id)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    try:
+        ss = http(c, "GET", "sessions") or []
+    except JError:
+        return ""
+    for s in ss[:4]:
+        kid, path = ((s.get("kernel") or {}).get("id") or ""), str(s.get("path") or "")
+        if not kid or ((s.get("kernel") or {}).get("execution_state") == "busy"):
+            continue
+        try:
+            ch = channel(c, "k", kid)
+            _, after, _ = ch.read(1 << 60, 0)
+            mid = execute(c, kid, "", stdin=False, expr={"cwd": "__import__('os').getcwd()"}, silent=True)
+            end, cwd = time.time() + wait, ""
+            while time.time() < end and not cwd:
+                items, after, closed = ch.read(after, min(0.3, max(0.05, end - time.time())))
+                for _, e in items:
+                    if isinstance(e, dict) and e.get("t") == "execute_reply" and e.get("p") == mid:
+                        d = ((e.get("c") or {}).get("user_expressions") or {}).get("cwd") or {}
+                        cwd = str((d.get("data") or {}).get("text/plain") or "").strip().strip("'\"").replace("\\\\", "\\") if d.get("status") == "ok" else "-"
+                if closed:
+                    break
+        except Exception:
+            continue
+        if not cwd or cwd == "-":
+            continue
+        sep = "\\" if "\\" in cwd and "/" not in cwd else "/"
+        rel = path.rsplit("/", 1)[0] if "/" in path else ""
+        cut = cwd.rstrip(sep)
+        if rel:
+            tail = sep + rel.replace("/", sep)
+            if not cut.endswith(tail):
+                continue                                                  # the kernel moved (os.chdir): it cannot tell
+            cut = cut[: -len(tail)]
+        _root_cache[c.id] = (time.time(), cut or sep)
+        return cut or sep
+    return ""
 
 
 def term_write(c, name, data=None, rows=None, cols=None):

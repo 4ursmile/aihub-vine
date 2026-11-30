@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sys
 import subprocess
 import tempfile
@@ -28,26 +29,27 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+if __name__ == "__main__" and os.environ.get("UI_MODE", "").strip().lower() == "suite":    # multi-user front door: decided before the UI loads,
+    from aihubui import suite                                                            # so it stays a small process (aihubui/suite.py)
+    sys.exit(suite.main())
+
 from aihubui import aihub as A, auth, chat, chatshare, codecomplete, drawioview, freechat, gitinspect, harness, harnesstools, hubusage, jupyter, jupyterai, magic, mcpclient, nodeenv, officeview, searchidx, selfupdate, sources, spacebundle, sqlstudio, store, term, usagereport, workpkg, works as W    # noqa: E402
 from aihubui.secretbox import Box, write_private                  # noqa: E402
+from aihubui.webconst import CSP, GZIP_EXT, PUB_DIR, PUB_PREFIX, STATIC, STATIC_TYPES   # noqa: E402  (shared with the AI Suite front door)
 
-STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MAX_BODY = 40 * 1024 * 1024
 TOKEN = secrets.token_urlsafe(32)
 SIGN_KEY = secrets.token_bytes(32)
 BOX = None
 ENGINE = None
 ADDR = {"host": "127.0.0.1", "port": 0}
-CSP = ("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "          # every library is vendored: no CDN for the UI itself
-       "img-src 'self' data: blob: https://tile.openstreetmap.org https://cdn.simpleicons.org; font-src 'self'; connect-src 'self'; frame-src 'self'; "
-       "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 PREVIEW_CSP = ("sandbox allow-scripts allow-forms allow-modals allow-popups; default-src 'self' 'unsafe-inline' data: blob:; "
                "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
                "img-src 'self' data: blob: https://cdn.jsdelivr.net; font-src 'self' data: https://cdn.jsdelivr.net; connect-src https:; frame-ancestors 'self'")
 
 
-PAGE = (b"<!doctype html><meta charset=utf-8><title>AI Hub UI</title><body style='font:16px/1.6 system-ui;max-width:640px;margin:12vh auto;padding:0 1.5rem;color:#141413;background:#faf9f5'>"
-        b"<h2 style='font-family:ui-serif,Georgia,serif'>AI Hub UI</h2><p>%s</p>"
+PAGE = (b"<!doctype html><meta charset=utf-8><title>AI Suite</title><body style='font:16px/1.6 system-ui;max-width:640px;margin:12vh auto;padding:0 1.5rem;color:#141413;background:#faf9f5'>"
+        b"<h2 style='font-family:ui-serif,Georgia,serif'>AI Suite</h2><p>%s</p>"
         b"<pre style='background:#1f1e1d;color:#e8e6df;padding:14px 16px;border-radius:12px;overflow:auto'>open \"$(cat ~/.aihub/ui/url.txt)\"</pre>"
         b"<p style='color:#73726c'>Windows: <code>start (Get-Content ~/.aihub/ui/url.txt)</code>. Linux: <code>xdg-open \"$(cat ~/.aihub/ui/url.txt)\"</code>. "
         b"The key keeps this UI private to your machine; once opened, the browser remembers it for 30 days.</p>")
@@ -361,8 +363,6 @@ def models_now(h, q, b):
     return A.models()
 
 
-PUB_PREFIX = "/pub/"
-PUB_DIR = os.path.join(STATIC, "vendor", "lazy", "drawio")                # draw.io viewer (Apache-2.0): see VERSIONS.json
 DRAWIO_VIEWER = "viewer-static.min.js"
 DRAWIO_REMOTE = "https://www.draw.io/js/viewer.min.js"                     # official viewer, loaded by the browser when none is vendored
 DRAWIO_HOSTS = "https://www.draw.io https://app.diagrams.net https://viewer.diagrams.net"
@@ -378,10 +378,7 @@ def drawio_native(path):
     return drawioview.native_page(path, DRAWIO_REMOTE, "") if DRAWIO_REMOTE else None
 
 
-GZIP_EXT = {".js", ".mjs", ".css", ".html", ".json", ".svg"}
 _STATIC_CACHE = {}                                  # (path, etag) -> bytes as sent (gzipped when the client accepts it)
-STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
-                ".html": "text/html; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml", ".wasm": "application/wasm"}
 BRAND = {"at": 0, "hub": None, "doc": {}}
 PALETTES = ("blue", "indigo", "purple", "pink", "red", "orange", "claude", "green", "teal")
 
@@ -1706,7 +1703,7 @@ def works_sources(h, q, b):
         items += [{"name": "node:" + t, "description": "Node · %s%s" % (sp["title"], " - " + sp["desc"][:80] if sp.get("desc") else ""), "source": "node", "key": (sp["title"] + " " + sp["group"] + " " + t).lower()}
                   for t, sp in W.catalogue().items() if W.runnable(sp) and (not words or words in (sp["title"] + " " + t).lower())][:20]
         items += [{"name": "data:" + sqlstudio.mention_name(c), "description": "Data · %s (%s%s)" % (c["name"], c["driver"], ", read-only" if c.get("readonly") else ""), "source": "data",
-                   "key": (c["name"] + " " + c["driver"]).lower()} for c in sqlstudio._load()["connections"] if not words or words.replace("data:", "") in (c["name"] + " " + c["driver"]).lower()][:20]
+                   "key": (c["name"] + " " + c["driver"]).lower()} for c in sqlstudio._all() if not words or words.replace("data:", "") in (c["name"] + " " + c["driver"]).lower()][:20]
         items += [{"name": "work:" + w["id"], "description": "Workflow · %s%s" % (w["title"], " - " + w["description"][:80] if w.get("description") else ""), "source": "work", "key": (w["title"] or "").lower()}
                   for w in store.works() if not words or words.replace("work:", "") in (w["title"] or "").lower()][:20]
     return {"items": items}
@@ -2343,8 +2340,11 @@ def sql_save(h, q, b):
 
 
 def sql_delete(h, q, b):
-    if not sqlstudio.delete(BOX, need(b, "id")):
-        raise Err("no such connection", 404)
+    try:
+        if not sqlstudio.delete(BOX, need(b, "id")):
+            raise Err("no such connection", 404)
+    except ValueError as e:
+        raise Err(str(e))
     return {"ok": True}
 
 
@@ -2628,7 +2628,24 @@ def jup_k_shutdown(h, q, b):
 
 
 def jup_term_new(h, q, b):
-    return jupyter.term_new(_jc(b))
+    return jupyter.term_new(_jc(b), str(b.get("cwd") or ""))
+
+
+def jup_root(h, q, b):
+    return {"root": jupyter.root_dir(_jc(b))}
+
+
+def jup_chat(h, q, b):
+    op = str(b.get("op") or "")
+    if op in ("send", "retry"):
+        ns = ""
+        if b.get("kid") and b.get("server"):
+            try:
+                ns = jupyter.namespace(_jc(b), str(b["kid"]))
+            except Exception:
+                ns = ""
+        return (jupyterai.chat_send if op == "send" else jupyterai.chat_retry)(BOX, b, ns)
+    return jupyterai.chat_op(op, b)
 
 
 def jup_term_write(h, q, b):
@@ -3051,11 +3068,17 @@ def work_hook(h, q, b):
     wid, nid = q.get("id", ""), q.get("node", "")
     if not store.ID.match(wid):
         raise Err("bad id")
-    return {"url": "http://127.0.0.1:%d/hook/%s/%s/%s" % (ADDR["port"], wid, nid, W.hook_token(wid, nid))}
+    base = os.environ.get("UI_PUBLIC_URL") or "http://127.0.0.1:%d" % ADDR["port"]      # under AI Suite: <suite>/u/<name>, which also wakes a stopped server
+    return {"url": "%s/hook/%s/%s/%s" % (base.rstrip("/"), wid, nid, W.hook_token(wid, nid))}
 
 
 def auth_status(h, q, b):
     return auth.status()
+
+
+def suite_busy(h, q, b):
+    """AI Suite asks before it stops an idle server: '' = nothing would be cut off."""
+    return {"busy": selfupdate.busy(ENGINE)}
 
 
 def auth_check(h, q, b):
@@ -3299,14 +3322,67 @@ ROUTES = {
     ("POST", "jupyter/ls"): _jx(jup_ls), ("POST", "jupyter/file/get"): _jx(jup_file_get), ("POST", "jupyter/file/put"): _jx(jup_file_put), ("POST", "jupyter/file/new"): _jx(jup_file_new),
     ("POST", "jupyter/file/rename"): _jx(jup_file_rename), ("POST", "jupyter/file/delete"): _jx(jup_file_delete), ("POST", "jupyter/file/copy"): _jx(jup_file_copy), ("POST", "jupyter/kernelspecs"): _jx(jup_kernelspecs),
     ("POST", "jupyter/session"): _jx(jup_session), ("POST", "jupyter/session/end"): _jx(jup_session_end), ("POST", "jupyter/kernel/execute"): _jx(jup_k_execute), ("POST", "jupyter/kernel/complete"): _jx(jup_k_complete), ("POST", "jupyter/kernel/inspect"): _jx(jup_k_inspect), ("GET", "jupyter/poll"): _jx(jup_k_poll),
-    ("POST", "jupyter/kernel/op"): _jx(jup_k_op), ("POST", "code/complete"): code_complete, ("POST", "jupyter/frame"): _jx(jup_frame), ("POST", "jupyter/term/new"): _jx(jup_term_new), ("POST", "jupyter/term/write"): _jx(jup_term_write), ("POST", "jupyter/term/close"): _jx(jup_term_close),
+    ("POST", "jupyter/kernel/op"): _jx(jup_k_op), ("POST", "code/complete"): code_complete, ("POST", "jupyter/frame"): _jx(jup_frame), ("POST", "jupyter/term/new"): _jx(jup_term_new), ("POST", "jupyter/root"): _jx(jup_root), ("POST", "jupyter/chat"): _jx(jup_chat), ("POST", "jupyter/term/write"): _jx(jup_term_write), ("POST", "jupyter/term/close"): _jx(jup_term_close),
     ("POST", "jupyter/running"): _jx(jup_running), ("POST", "jupyter/kernel/shutdown"): _jx(jup_k_shutdown),
     ("POST", "jupyter/sql/run"): _jx(jup_sql_run), ("POST", "jupyter/ai/suggest"): _jx(jup_ai("suggest")), ("POST", "jupyter/ai/write"): _jx(jup_ai("write")), ("POST", "jupyter/ai/fix"): _jx(jup_ai("fix")),
     ("GET", "jupyter/settings"): _jx(jup_settings), ("POST", "jupyter/settings"): _jx(jup_settings), ("POST", "jupyter/run/start"): _jx(jup_run_start), ("GET", "jupyter/run/status"): _jx(jup_run_status),
     ("POST", "jupyter/run/stop"): _jx(jup_run_stop), ("POST", "jupyter/expose"): _jx(jup_expose),
-    ("GET", "auth"): auth_status, ("POST", "auth/check"): auth_check, ("POST", "auth/login"): auth_login,
+    ("GET", "auth"): auth_status, ("GET", "suite/busy"): suite_busy, ("POST", "auth/check"): auth_check, ("POST", "auth/login"): auth_login,
     ("GET", "secrets"): secrets_list, ("PUT", "secrets"): secret_put, ("POST", "secrets/remove"): secret_remove,
 }
+
+
+def _suite_seed():
+    """Under AI Suite: sign this person's `aihub` CLI in with the hub session the suite got at sign-in (written here, by the person's own process,
+    so the suite never writes into a home folder it does not own). An existing sign-in of the same account is kept."""
+    raw = os.environ.pop("AIHUB_SUITE_CRED", "")
+    try:
+        cred = json.loads(raw) if raw else {}
+    except ValueError:
+        cred = {}
+    home = os.environ.get("AIHUB_HOME") or os.path.join(os.path.expanduser("~"), ".aihub")
+    os.makedirs(home, mode=0o700, exist_ok=True)
+
+    def load(name):
+        try:
+            with open(os.path.join(home, name), encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+    if cred.get("hub") and not load("config.json").get("hub"):
+        c = load("config.json")
+        c["hub"] = cred["hub"]
+        write_private(os.path.join(home, "config.json"), json.dumps(c, indent=2).encode("utf-8"))
+    pyz, py = str(cred.get("cli") or ""), str(cred.get("cli_python") or sys.executable)
+    if os.name != "nt" and pyz and os.path.isfile(pyz):          # the shared CLI: ~/.aihub/bin/aihub (shim) + aihub.pyz -> the suite's copy
+        bindir = os.path.join(home, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        link, shim = os.path.join(bindir, "aihub.pyz"), os.path.join(bindir, "aihub")
+        if not os.path.lexists(link):
+            try:
+                os.symlink(pyz, link)
+            except OSError:
+                pass
+        if not os.path.exists(shim):
+            with open(shim, "w", encoding="utf-8") as f:
+                f.write('#!/bin/sh\nexec "%s" "$HOME/.aihub/bin/aihub.pyz" "$@"\n' % py)
+            os.chmod(shim, 0o755)
+    cur = load("credentials.json")
+    if cred.get("token") and cred.get("username") and not (cur.get("token") and cur.get("username") == cred["username"]):
+        write_private(os.path.join(home, "credentials.json"), json.dumps({"token": cred["token"], "username": cred["username"]}, indent=2).encode("utf-8"))
+
+
+def _suite_watch():
+    """Leave when the suite is gone (killed, crashed): an orphaned server would hold memory nobody can reach."""
+    parent = os.getppid()
+
+    def loop():
+        while True:
+            time.sleep(5)
+            if os.getppid() != parent:
+                os._exit(0)
+    threading.Thread(target=loop, daemon=True, name="suite-watch").start()
 
 
 def main():
@@ -3315,35 +3391,58 @@ def main():
         from aihubui import workscli
         sys.exit(workscli.main(sys.argv[2:]))
     folder = store.ui_dir()
-    # the key survives restarts, cookie lasts 90 days (a restart used to lock every open tab out); delete ~/.aihub/ui/token to rotate it
-    tokf, fresh = os.path.join(folder, "token"), False
-    try:
-        with open(tokf, encoding="utf-8") as f:
-            TOKEN = f.read().strip()
-    except OSError:
-        TOKEN = ""
+    under_suite = os.environ.get("UI_SUITE") == "1"                 # one person's server behind AI Suite: key, socket and sign-in come from the suite
+    fresh = False
+    if under_suite:
+        TOKEN = os.environ.pop("UI_TOKEN", "")
+        _suite_seed()
+    else:
+        # the key survives restarts, cookie lasts 90 days (a restart used to lock every open tab out); delete ~/.aihub/ui/token to rotate it
+        tokf = os.path.join(folder, "token")
+        try:
+            with open(tokf, encoding="utf-8") as f:
+                TOKEN = f.read().strip()
+        except OSError:
+            TOKEN = ""
+        if len(TOKEN) < 30:
+            TOKEN, fresh = secrets.token_urlsafe(32), True
+            write_private(tokf, TOKEN.encode("utf-8"))
     if len(TOKEN) < 30:
-        TOKEN, fresh = secrets.token_urlsafe(32), True
-        write_private(tokf, TOKEN.encode("utf-8"))
+        sys.exit("aihub-ui: no usable key (UI_TOKEN)")
     A.prefetch()                                                  # `aihub list` warms up while the rest starts: the first page needs no CLI run
     BOX = Box(folder)
     sqlstudio.bind(BOX)
-    ENGINE = W.Engine(BOX)
+    works_off = under_suite and "works" in os.environ.get("AIHUB_SUITE_OFF", "").split(",")      # the suite's admin turned Works off for this person
+    ENGINE = W.Engine(BOX, schedule=not works_off, triggers=not works_off)
     store.purge_incognito()                                       # incognito chats never outlive the UI process
     searchidx.warm()                                              # chat search index: brought up to date in the background
-    want = int(os.environ.get("UI_PORT") or 8765)
-    try:
-        srv = ThreadingHTTPServer(("127.0.0.1", want), H)
-    except OSError:
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)           # port taken: take a free one
+    fd = os.environ.pop("UI_LISTEN_FD", "")
+    if fd:                                                        # AI Suite bound the port and queues requests on it while this process starts
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H, bind_and_activate=False)
+        srv.socket.close()
+        srv.socket = socket.socket(fileno=int(fd))
+        srv.server_address = srv.socket.getsockname()[:2]
+        srv.server_name, srv.server_port = "127.0.0.1", srv.server_address[1]
+    else:
+        want = int(os.environ.get("UI_PORT") or 8765)
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", want), H)
+        except OSError:
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), H)       # port taken: take a free one
     srv.daemon_threads = True
     ADDR["port"] = srv.server_address[1]
-    url = "http://127.0.0.1:%d/?t=%s" % (ADDR["port"], TOKEN)
-    write_private(os.path.join(folder, "url.txt"), (url + "\n").encode("utf-8"))
-    print("aihub-ui listening on http://127.0.0.1:%d (open the address in %s)" % (ADDR["port"], os.path.join(folder, "url.txt")), flush=True)
-    if (os.environ.get("UI_OPEN", "1") == "1" and fresh) or os.environ.get("UI_OPEN") == "force":     # first start only: later restarts keep the key
-        threading.Timer(0.6, lambda: open_url(url)).start()
-    selfupdate.start(ENGINE, selfupdate.restarter(srv, ENGINE))
+    if under_suite:
+        print("aihub-ui for AI Suite user %s on 127.0.0.1:%d" % (os.environ.get("AIHUB_SUITE_USER", "?"), ADDR["port"]), flush=True)
+        _suite_watch()
+        # Restart = exit: the suite starts this server again on the next request. Updates belong to the suite's admin (one shared copy of the code).
+        selfupdate._ctl.update(engine=ENGINE, restart=lambda: (ENGINE.shutdown(), os._exit(0)))
+    else:
+        url = "http://127.0.0.1:%d/?t=%s" % (ADDR["port"], TOKEN)
+        write_private(os.path.join(folder, "url.txt"), (url + "\n").encode("utf-8"))
+        print("aihub-ui listening on http://127.0.0.1:%d (open the address in %s)" % (ADDR["port"], os.path.join(folder, "url.txt")), flush=True)
+        if (os.environ.get("UI_OPEN", "1") == "1" and fresh) or os.environ.get("UI_OPEN") == "force":     # first start only: later restarts keep the key
+            threading.Timer(0.6, lambda: open_url(url)).start()
+        selfupdate.start(ENGINE, selfupdate.restarter(srv, ENGINE))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -3352,4 +3451,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if os.environ.get("UI_MODE", "").strip().lower() == "preload":        # AI Suite's preloaded spawner: forks people's servers from this process
+        from aihubui import preload
+        preload.serve(sys.modules[__name__])
+    else:
+        main()

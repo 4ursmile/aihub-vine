@@ -447,6 +447,7 @@ aihub work run W [--input name=value|name=@file] [--text T] [--node TRIGGER] [-q
 aihub work runs W [-n N] | logs W [RUN] [--node N]
 aihub work serve [--hooks PORT]                  # fire cron and package triggers of enabled works until stopped (--hooks: webhooks on 127.0.0.1:PORT, same URLs and tokens as the UI)
 aihub work serve --bg                            # the same in the background: runs as `aihub-works` under `aihub run` (restart always); `aihub run logs aihub-works -f`, `aihub run stop aihub-works`
+aihub work tick                                  # fire the cron / interval triggers that are due (also one missed), wait for their runs, exit (AI Suite's works pool uses it)
 aihub work cred list | kinds | template KIND | show SET | add --kind K --name N [--file F|-] | set SET [--name N] [--file F|-] | rm SET [-y]
 aihub work lib                                   # folder of aihub_vault + aihub_data for your own scripts (PYTHONPATH=$(aihub work lib) python my_etl.py)
 aihub work env list                              # managed Python environments (~/.aihub/ui/envs/NAME)
