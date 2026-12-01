@@ -386,6 +386,7 @@ def local_start(rec):
     with open(log, "wb") as lf:
         p = subprocess.Popen(argv, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=root, env=env, start_new_session=True)
     lc = {"p": p, "port": port, "token": token}
+    _pidfile_write(rec["id"], p.pid, token)
     c = Conn(rec, "http://127.0.0.1:%d/" % port, token, True)
     end, last = time.time() + 60, ""
     while time.time() < end:
@@ -413,16 +414,81 @@ def local_start(rec):
 
 def local_stop(sid):
     lc = LOCAL.pop(sid, None)
+    _pidfile_drop(sid)
     if lc and lc["p"].poll() is None:
         try:
-            lc["p"].terminate()
+            lc["p"].terminate()                  # Jupyter Server shuts its kernels down on SIGTERM
         except OSError:
             pass
         return True
     return False
 
 
-atexit.register(lambda: [local_stop(k) for k in list(LOCAL)])
+def local_stop_all():
+    for k in list(LOCAL):
+        local_stop(k)
+
+
+atexit.register(local_stop_all)
+
+
+# A local server runs in its own session, so nothing ends it with the UI. The pid file lets the next start stop one a crash or SIGKILL left behind
+# (each leftover is a Jupyter Server plus its kernels, kept running for nobody).
+def _pidfile(sid):
+    return store.ui_dir("jupyter-%s.pid" % re.sub(r"[^A-Za-z0-9_.-]", "_", str(sid))[:80])
+
+
+def _pidfile_write(sid, pid, token):
+    try:
+        with open(_pidfile(sid), "w", encoding="utf-8") as f:
+            f.write("%d %s\n" % (pid, token))
+    except OSError:
+        pass
+
+
+def _pidfile_drop(sid):
+    try:
+        os.remove(_pidfile(sid))
+    except OSError:
+        pass
+
+
+def reap_stale():
+    """Stop local Jupyter servers an earlier run of this UI left running. Only a process whose command line still holds the token we wrote
+    is touched (a reused pid is left alone). -> how many were stopped."""
+    if os.name == "nt":
+        return 0
+    n, d = 0, store.ui_dir()
+    try:
+        names = [f for f in os.listdir(d) if f.startswith("jupyter-") and f.endswith(".pid")]
+    except OSError:
+        return 0
+    for f in names:
+        path = os.path.join(d, f)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                pid, token = fh.read().split()[:2]
+            pid = int(pid)
+        except (OSError, ValueError):
+            pid, token = 0, ""
+        mine = any(lc["p"].pid == pid for lc in LOCAL.values())
+        if pid > 1 and token and not mine:
+            try:
+                cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+            except (OSError, subprocess.SubprocessError):
+                cmd = ""
+            if "jupyter_server" in cmd and token in cmd:
+                try:
+                    os.kill(pid, 15)
+                    n += 1
+                except OSError:
+                    pass
+        if not mine:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    return n
 
 
 def conn(box, ref):

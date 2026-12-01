@@ -767,7 +767,7 @@ function Chat({ id, boot, refresh, newChat, prefs, savePrefs, slash, onMenu, onB
           const f = ev.items.find((x) => /\.(html?|svg)$/i.test(x.path)) || ev.items.find((x) => /\.md$/i.test(x.path)); if (f && engineNow.current === "free" && !dirtyRef.current) { setPrev(f.path); setTab("preview"); setOpen(true); }
         }
         else if (ev.k === "compact") { setHist((h) => [...h, ev]); if (actRef.current && actRef.current.k === "compact") setActK({ k: "think" }); }
-        else if (ev.k === "tool_result" || ev.k === "result" || ev.k === "note" || ev.k === "perm" || ev.k === "perm_answer") setHist((h) => [...h, ev]);
+        else if (ev.k === "tool_result" || ev.k === "result" || ev.k === "note" || ev.k === "perm" || ev.k === "perm_answer") { setHist((h) => [...h, ev]); if (ev.k === "result") window.dispatchEvent(new Event("aihub-turn")); }     // a turn ended: the price alerts may have news
         else if (ev.k === "user") { setHist((h) => [...h, ev]); setHints((l) => { const i = l.indexOf(ev.text); return i < 0 ? l.slice(1) : l.filter((_, j) => j !== i); }); }       // Claude read a message sent mid-answer
         else if (ev.k === "hint_lost") { setHints((l) => l.filter((x) => x !== ev.text)); addQueue({ text: ev.text, atts: [], cmd: false }, true); toast("Your message came too late for this answer: it is first in the queue"); }
         else if (ev.k === "error") { setHist((h) => [...h, ev]); if (ev.auth) setSignin(true); }

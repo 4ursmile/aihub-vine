@@ -273,6 +273,49 @@ class Helpers(unittest.TestCase):
             A.run = orig
         self.assertEqual(len(calls), 1)
 
+    def _fake_usage(self, rules):
+        calls = []
+        orig_run, orig_prefs = A.run, store.prefs
+        self.addCleanup(setattr, A, "run", orig_run)
+        self.addCleanup(setattr, store, "prefs", orig_prefs)
+        self.addCleanup(usagereport._cache.clear)
+        self.addCleanup(usagereport._al.clear)
+        A.run = lambda args, stdin=None, timeout=600: calls.append(args) or {"ok": True, "data": []}
+        store.prefs = lambda: {"alerts": rules}
+        usagereport._cache.clear()
+        usagereport._al.clear()
+        return calls
+
+    def test_alert_bar_without_rules_runs_no_cli(self):
+        calls = self._fake_usage([])
+        self.assertEqual(usagereport.alerts(), {"alerts": [], "rules": 0, "next": 0})
+        self.assertEqual(calls, [])
+
+    def test_alerts_scan_only_after_usage_moved(self):
+        from aihubui import hubusage
+        calls = self._fake_usage([{"id": "r", "period": "today", "n": 1, "limit": 1.0, "at": [50]}])
+        self.assertEqual(usagereport.alerts()["rules"], 1)
+        usagereport._cache.clear()
+        usagereport.alerts()
+        self.assertEqual(len(calls), 1)                              # nothing happened since: no second scan
+        hubusage._gen[0] += 1                                        # a turn ended, but the scan was moments ago
+        self.assertGreater(usagereport.alerts()["next"], 0)
+        self.assertEqual(len(calls), 1)
+        usagereport._al["s"]["t"] -= usagereport.ALERT_MIN_GAP + 1
+        self.assertEqual(usagereport.alerts()["next"], 0)
+        self.assertEqual(len(calls), 2)
+        usagereport._al["s"]["t"] -= usagereport.ALERT_MAX_AGE + 1  # no event at all for a long time (usage outside the UI)
+        usagereport.alerts()
+        self.assertEqual(len(calls), 3)
+
+    def test_stale_usage_documents_are_dropped(self):
+        usagereport._cache[("x",)] = (time.time() - usagereport.TTL - 1, {"big": "x" * 1000})
+        usagereport._scache["y"] = (time.time(), [])
+        self.addCleanup(usagereport._scache.clear)
+        usagereport._expire()
+        self.assertNotIn(("x",), usagereport._cache)
+        self.assertIn("y", usagereport._scache)
+
     def test_mentions_time_out_into_a_note(self):
         orig, sources.DEADLINE = sources._space, 0.3
         sources._space = lambda ref, folder: time.sleep(2) or "late"

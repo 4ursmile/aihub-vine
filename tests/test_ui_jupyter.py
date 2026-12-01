@@ -329,3 +329,37 @@ class JupyterTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(os.name == "nt", "pid files are POSIX only")
+class StaleLocalServer(unittest.TestCase):
+    """A local Jupyter server runs in its own session: one a killed or crashed UI left behind is stopped on the next start."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old = store.ui_dir
+        store.ui_dir = lambda *a: os.path.join(self.tmp, *a)
+        self.addCleanup(setattr, store, "ui_dir", self.old)
+
+    def spawn(self, *argv):
+        import subprocess
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"] + list(argv))
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait()))
+        return p
+
+    def test_reaps_only_a_process_that_still_holds_its_token(self):
+        left = self.spawn("jupyter_server", "--ServerApp.token=tok-left")
+        other = self.spawn("jupyter_server", "--ServerApp.token=someone-else")
+        jupyter._pidfile_write("a", left.pid, "tok-left")
+        jupyter._pidfile_write("b", other.pid, "tok-gone")         # pid reused by another program: left alone
+        self.assertEqual(jupyter.reap_stale(), 1)
+        self.assertEqual(left.wait(5), -15)
+        self.assertIsNone(other.poll())
+        self.assertFalse([f for f in os.listdir(self.tmp) if f.endswith(".pid")])
+
+    def test_stop_drops_the_pid_file(self):
+        p = self.spawn("jupyter_server")
+        jupyter.LOCAL["x"] = {"p": p, "port": 1, "token": "t"}
+        jupyter._pidfile_write("x", p.pid, "t")
+        self.assertTrue(jupyter.local_stop("x"))
+        self.assertFalse(os.path.exists(jupyter._pidfile("x")))

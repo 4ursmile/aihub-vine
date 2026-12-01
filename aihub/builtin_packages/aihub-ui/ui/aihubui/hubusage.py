@@ -101,9 +101,17 @@ def use(component, package="aihub-ui", session="", detail=None):
         pass
 
 
+_gen = [0]                          # bumped on every turn / finished run: the price alerts scan again only after this moved
+
+
+def generation():
+    return _gen[0]
+
+
 def kick():
     global _timer
     with _lock:
+        _gen[0] += 1
         if _timer is not None:
             return                                                  # an upload is already scheduled: it will carry this turn too
         _timer = threading.Timer(WINDOW, _run)

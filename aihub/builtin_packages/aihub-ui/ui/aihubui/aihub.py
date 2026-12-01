@@ -494,8 +494,22 @@ def models():
     return {"models": out, "default": s.get("model") or "", "effort": s.get("effortLevel") or ""}
 
 
+_slash = {"t": 0.0, "root": None, "out": []}
+SLASH_TTL = 30.0
+
+
 def slash_commands():
-    """Slash commands Claude Code knows: ~/.claude/commands/**/*.md and skills (~/.claude/skills/*/SKILL.md, plugin skills). Names + descriptions only."""
+    """Slash commands Claude Code knows: ~/.claude/commands/**/*.md and skills (~/.claude/skills/*/SKILL.md, plugin skills). Names + descriptions only.
+    Kept SLASH_TTL s: the walk reads every plugin folder (hundreds of dirs, ~50 ms of CPU) and every page load asks for it."""
+    root = CLAUDE_HOME()
+    if _slash["root"] == root and time.time() - _slash["t"] < SLASH_TTL:
+        return [dict(c) for c in _slash["out"]]
+    out = _slash_scan(root)
+    _slash.update(t=time.time(), root=root, out=out)
+    return [dict(c) for c in out]
+
+
+def _slash_scan(root):
     out, seen = [], set()
 
     def front(path):
@@ -511,7 +525,6 @@ def slash_commands():
         if re.match(r"^[A-Za-z0-9][\w:.-]{0,60}$", name) and name not in seen:
             seen.add(name)
             out.append({"name": name, "description": desc, "source": src})
-    root = CLAUDE_HOME()
     cmd = os.path.join(root, "commands")
     for d, _, fs in os.walk(cmd):
         for f in fs:

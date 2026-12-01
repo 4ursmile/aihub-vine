@@ -8,14 +8,28 @@ const usd = (v) => "$" + (v >= 100 ? v.toFixed(0) : v >= 0.01 || !v ? v.toFixed(
 const tok = (n) => (n >= 1e9 ? (n / 1e9).toFixed(1) + "B" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(Math.round(n || 0)));
 const ago = (t) => { const s = Math.max(0, Date.now() / 1000 - t); return s < 90 ? "just now" : s < 5400 ? Math.round(s / 60) + " min ago" : s < 129600 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " d ago"; };
 
+// Event driven, no timer: asked on load, after a turn ends ("aihub-turn", a burst = one ask), when alert rules change ("aihub-usage") and when
+// the tab comes back after a change or 30 min. A hidden tab never asks; no rules = turns ask nothing. The server scans only if usage moved.
 export function useAlerts(api) {
   const [al, setAl] = useState([]);
   useEffect(() => {
-    let live = true;
-    const load = () => api("usage").then((d) => live && setAl(d.alerts || [])).catch(() => {});
-    load(); const t = setInterval(load, 300000);
-    const on = () => load(); window.addEventListener("aihub-usage", on);
-    return () => { live = false; clearInterval(t); window.removeEventListener("aihub-usage", on); };
+    let live = true, rules = true, dirty = false, last = 0, seen = "[]", deb = 0, again = 0;
+    const load = () => {
+      dirty = false; last = Date.now(); clearTimeout(again);
+      api("usage?alerts=1").then((d) => {
+        if (!live) return;
+        rules = d.rules !== 0;
+        const a = d.alerts || [], j = JSON.stringify(a);
+        if (j !== seen) { seen = j; setAl(a); }               // same alerts: no re-render of the whole app
+        if (d.next > 0) again = setTimeout(kick, d.next * 1000);  // scanned moments ago: one more ask when the server can have news
+      }).catch(() => {});
+    };
+    const kick = () => { if (!rules || !live) return; if (document.hidden) { dirty = true; return; } clearTimeout(deb); deb = setTimeout(load, 4000); };
+    const onRules = () => { rules = true; load(); };
+    const onVis = () => { if (!document.hidden && rules && (dirty || Date.now() - last > 1800000)) load(); };
+    load();
+    window.addEventListener("aihub-usage", onRules); window.addEventListener("aihub-turn", kick); document.addEventListener("visibilitychange", onVis);
+    return () => { live = false; clearTimeout(deb); clearTimeout(again); window.removeEventListener("aihub-usage", onRules); window.removeEventListener("aihub-turn", kick); document.removeEventListener("visibilitychange", onVis); };
   }, []);
   return al;
 }

@@ -309,8 +309,11 @@ def shutdown():
     with _pool_lock:
         old = list(_pool.values())
         _pool.clear()
-    for s in old:
-        s.close()
+    ts = [threading.Thread(target=s.close, daemon=True) for s in old]     # side by side: each close may wait 3 s for its server to go
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(8)
 
 
 META = "aihub_mcp"

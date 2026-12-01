@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import sys
 import subprocess
@@ -1804,6 +1805,8 @@ def _sse(h, sid):
 def usage_get(h, q, b):
     """Usage page + price alerts. `days` = the "last N days" window (also the budget window); `fresh=1` skips the 45 s cache."""
     try:
+        if q.get("alerts") == "1":                                   # the alert bar: no CLI run when there are no rules
+            return usagereport.alerts()
         return usagereport.report(q.get("days") or 7, force=q.get("fresh") == "1")
     except ValueError as e:
         raise Err(str(e))
@@ -3397,6 +3400,17 @@ def _suite_seed():
         write_private(os.path.join(home, "credentials.json"), json.dumps({"token": cred["token"], "username": cred["username"]}, indent=2).encode("utf-8"))
 
 
+def _stop_children():
+    """Stop what this server started in process groups of their own: local Jupyter servers (with their kernels) and pooled MCP servers.
+    Nothing else ends them: `aihub run` stops and restarts the UI with SIGTERM, and a restart execs or exits in place, so every restart
+    used to leave another set running."""
+    for f in (jupyter.local_stop_all, mcpclient.shutdown):
+        try:
+            f()
+        except Exception:
+            pass
+
+
 def _suite_watch():
     """Leave when the suite is gone (killed, crashed): an orphaned server would hold memory nobody can reach."""
     parent = os.getppid()
@@ -3405,6 +3419,7 @@ def _suite_watch():
         while True:
             time.sleep(5)
             if os.getppid() != parent:
+                _stop_children()
                 os._exit(0)
     threading.Thread(target=loop, daemon=True, name="suite-watch").start()
 
@@ -3440,6 +3455,7 @@ def main():
     ENGINE = W.Engine(BOX, schedule=not works_off, triggers=not works_off)
     store.purge_incognito()                                       # incognito chats never outlive the UI process
     searchidx.warm()                                              # chat search index: brought up to date in the background
+    threading.Thread(target=jupyter.reap_stale, daemon=True, name="jupyter-reap").start()     # Jupyter servers a crashed earlier run left behind
     fd = os.environ.pop("UI_LISTEN_FD", "")
     if fd:                                                        # AI Suite bound the port and queues requests on it while this process starts
         srv = ThreadingHTTPServer(("127.0.0.1", 0), H, bind_and_activate=False)
@@ -3459,19 +3475,27 @@ def main():
         print("aihub-ui for AI Suite user %s on 127.0.0.1:%d" % (os.environ.get("AIHUB_SUITE_USER", "?"), ADDR["port"]), flush=True)
         _suite_watch()
         # Restart = exit: the suite starts this server again on the next request. Updates belong to the suite's admin (one shared copy of the code).
-        selfupdate._ctl.update(engine=ENGINE, restart=lambda: (ENGINE.shutdown(), os._exit(0)))
+        selfupdate._ctl.update(engine=ENGINE, restart=lambda: (ENGINE.shutdown(), _stop_children(), os._exit(0)))
     else:
         url = "http://127.0.0.1:%d/?t=%s" % (ADDR["port"], TOKEN)
         write_private(os.path.join(folder, "url.txt"), (url + "\n").encode("utf-8"))
         print("aihub-ui listening on http://127.0.0.1:%d (open the address in %s)" % (ADDR["port"], os.path.join(folder, "url.txt")), flush=True)
         if (os.environ.get("UI_OPEN", "1") == "1" and fresh) or os.environ.get("UI_OPEN") == "force":     # first start only: later restarts keep the key
             threading.Timer(0.6, lambda: open_url(url)).start()
-        selfupdate.start(ENGINE, selfupdate.restarter(srv, ENGINE))
+        selfupdate.start(ENGINE, selfupdate.restarter(srv, ENGINE, _stop_children))
+
+    def _term(*_):
+        raise KeyboardInterrupt                                   # SIGTERM (`aihub run` stop/restart) ends like Ctrl+C: children stopped, atexit runs
+    try:
+        signal.signal(signal.SIGTERM, _term)
+    except (ValueError, OSError, AttributeError):                  # not the main thread / no SIGTERM
+        pass
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     ENGINE.shutdown()
+    _stop_children()
 
 
 if __name__ == "__main__":

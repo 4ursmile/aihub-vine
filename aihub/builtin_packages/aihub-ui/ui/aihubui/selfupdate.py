@@ -167,10 +167,13 @@ def status():
     return dict(state, mode=p, newer=bool(state["installed"] and state["latest"] and vkey(state["latest"]) > vkey(state["installed"])))
 
 
-def restarter(srv, engine):
-    """The function the loop calls to restart: leave to the supervisor of `aihub run`, else exec this program again in place."""
+def restarter(srv, engine, cleanup=None):
+    """The function the loop calls to restart: leave to the supervisor of `aihub run`, else exec this program again in place.
+    CLEANUP stops what the server started in process groups of its own (neither path runs atexit)."""
     def go():
         engine.shutdown()
+        if cleanup:
+            cleanup()
         if os.environ.get("AIHUB_RUN_ID"):
             os._exit(0)
         try:

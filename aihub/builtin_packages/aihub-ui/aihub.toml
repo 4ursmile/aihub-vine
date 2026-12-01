@@ -1,6 +1,6 @@
 [package]
 name = "aihub-ui"
-version = "1.74.0"
+version = "1.74.1"
 type = "service"
 description = "AI Suite: chat with Claude Code, manage packages, services, MCP servers, logins, knowledge, notebooks and works. One person on localhost, or many people (UI_MODE=suite): AI Hub accounts, a home folder and server per person, optional Jupyter per person."
 tags = ["aihub", "ui", "chat", "local", "suite", "multi-user", "jupyter"]

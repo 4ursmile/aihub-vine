@@ -78,6 +78,61 @@ _flight = {}                                        # key -> lock: one `aihub us
 _CACHE_MAX = 16
 
 
+_al = {}                            # "s" -> the last alert answer: {key, gen, day, t, alerts}
+ALERT_MAX_AGE = 1800.0              # usage made outside this UI (Claude Code in a terminal) bumps no generation: it shows within this
+ALERT_MIN_GAP = 60.0                # a burst of turns = at most one scan a minute
+
+
+def alerts():
+    """-> {"alerts", "rules": how many, "next": seconds until a newer answer can exist (0 = this one is current)} for the alert bar.
+    Event driven and lazy: the `aihub usage` scan (about 1.2 s of CPU over every session log) runs only when a page asks AND something
+    changed since the last scan (a turn or run of this UI, hubusage.generation(), a new day, other rules) or ALERT_MAX_AGE passed.
+    No rules = no scan at all."""
+    rules = store.prefs().get("alerts") or []
+    if not rules:
+        _al.clear()
+        return {"alerts": [], "rules": 0, "next": 0}
+    key, gen, day, now = repr(rules), hubusage.generation(), datetime.date.today().isoformat(), time.time()
+    st = _al.get("s")
+    if st and st["key"] == key and st["day"] == day:
+        age = now - st["t"]
+        if st["gen"] == gen and age < ALERT_MAX_AGE:
+            return {"alerts": st["alerts"], "rules": len(rules), "next": 0}
+        if age < ALERT_MIN_GAP:                                     # changed, but scanned moments ago: the page asks again then
+            return {"alerts": st["alerts"], "rules": len(rules), "next": int(ALERT_MIN_GAP - age) + 1}
+    doc = report(7, force=bool(st))                                 # report's own 45 s cache would hide the turn that just ended
+    _al["s"] = {"key": key, "gen": gen, "day": day, "t": time.time(), "alerts": doc["alerts"]}
+    return {"alerts": doc["alerts"], "rules": len(rules), "next": 0}
+
+
+_purge_at = [None]
+
+
+def _expire_later():
+    """Drop cached usage documents once they are stale, so a Usage page visit does not keep megabytes of rows for the life of the server."""
+    with _lock:
+        if _purge_at[0] is not None:
+            return
+        t = _purge_at[0] = threading.Timer(TTL + 5, _expire)
+    t.daemon = True
+    t.start()
+
+
+def _expire():
+    now = time.time()
+    with _lock:
+        _purge_at[0] = None
+        for c in (_cache, _scache):
+            for k in [k for k, v in c.items() if now - v[0] >= TTL]:
+                c.pop(k, None)
+        for f in (_flight, _sflight):
+            for k in [k for k in f if not f[k].locked()]:
+                f.pop(k, None)
+        left = bool(_cache or _scache)
+    if left:
+        _expire_later()
+
+
 def report(days=7, force=False):
     """-> the Usage page document. ValueError for a `days` that is not a number. Concurrent calls for the same window share one CLI run."""
     try:
@@ -110,9 +165,7 @@ def report(days=7, force=False):
             _cache[key] = (time.time(), out)
             while len(_cache) > _CACHE_MAX:
                 _cache.pop(min(_cache, key=lambda k: _cache[k][0]))
-            if len(_flight) > 64:                                  # rules change the key: forget locks of windows no longer cached
-                for k in [k for k in _flight if k not in _cache and k != key and not _flight[k].locked()]:
-                    _flight.pop(k, None)
+        _expire_later()
         return out
 
 
@@ -153,6 +206,7 @@ def _all_sessions(days, force):
             _scache[key] = (time.time(), rows)
             while len(_scache) > 8:
                 _scache.pop(min(_scache, key=lambda k: _scache[k][0]))
+        _expire_later()
         return rows
 
 
