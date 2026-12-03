@@ -1202,7 +1202,11 @@ button.dl.gap:hover{color:var(--ink);background:var(--hover)}
 [data-lite] .shine{color:var(--mute);-webkit-text-fill-color:currentColor;background:none}
 [data-lite] .msgs{background:none}
 /* notebook outputs: hide / scroll in a box / full height, per cell (metadata.jupyter.outputs_hidden, metadata.scrolled) */
-.nbj .nb-outs.scroll{max-height:min(62vh,560px);overflow:auto;overscroll-behavior:contain}
+.nbj .nb-outs.scroll{max-height:min(62vh,560px);overflow:auto}
+/* scrolling: an output box scrolls on the selected cell only; the wheel over any other cell scrolls the notebook (no catching on each box passed) */
+.nbj .nb-cell:not(.sel) .nb-outs.scroll{overflow-y:hidden}
+.nbj .nb-cell:not(.sel) .nb-outs.scroll.more{-webkit-mask-image:linear-gradient(#000 calc(100% - 40px),transparent);mask-image:linear-gradient(#000 calc(100% - 40px),transparent)}
+.nbj .nb-cells{overflow-anchor:auto}
 .nbj .nb-outs.scroll .nb-o,.nbj .nb-outs.full .nb-o,.nbj .nb-outs.scroll .dv-table .nb-o,.nbj .nb-outs.full .dv-table .nb-o{max-height:none}
 .nbj-ohid{display:inline-flex;align-items:center;gap:6px;margin:4px 0 0 10px;padding:2px 10px;border:1px dashed var(--line2);border-radius:var(--r-sm);background:none;color:var(--mute);font-size:var(--fs-sm);cursor:pointer}.nbj-ohid:hover{color:var(--ink);border-color:var(--accent)}
 .nbj-th2:focus:not(:focus-visible){outline:0}
@@ -1374,7 +1378,6 @@ button.dl.gap:hover{color:var(--ink);background:var(--hover)}
    command mode, the Contents marks, editor panes and the notebook chat */
 .nbj .nb-add,.nbj .nb-add:hover,.nbj .nb-add:focus-within{height:12px;align-items:flex-end;position:relative;z-index:3}
 .nbj .nb-add button{height:20px;pointer-events:none}.nbj .nb-add:hover button,.nbj .nb-add:focus-within button{pointer-events:auto}
-.nbj .nb-cw:hover{content-visibility:visible}
 .nbj .nb-cell:focus{outline:0}.nbj .nb-cell.sel:focus{border-left-color:var(--accent2,var(--accent));box-shadow:inset 1px 0 0 var(--accent2,var(--accent))}
 .nbj-fold{position:absolute;top:4px;right:2px;width:24px;height:24px;display:grid;place-items:center;padding:0;border:0;background:none;border-radius:var(--r-sm);color:var(--mute);cursor:pointer;opacity:.5;transition:opacity var(--t-fast)}
 .nbj-fold svg{transition:transform var(--t-fast)}.nbj-fold.o svg{transform:rotate(90deg)}
@@ -1442,3 +1445,18 @@ button.dl.gap:hover{color:var(--ink);background:var(--hover)}
 /* a pane narrower than the page: the notebook bar wraps instead of cutting off Chat, the kernel and Save; the key hints go */
 .nbj-pbody>.nbj-tab{container-type:inline-size}
 @container (max-width:760px){.nbj-colab{flex-wrap:wrap;overflow:visible;row-gap:2px}.nbj .ebar .hint{display:none}.nbj-kname{display:none}}
+
+/* ---------- 1.75: find marks outside the notebook, the code box's find bar (Data Studio), Data Studio panes */
+.nb-src>.nbj-marks{color:transparent;pointer-events:none;border:0;margin:0}
+.cb-find{grid-area:1/1;justify-self:end;align-self:start;position:sticky;top:6px;right:8px;z-index:6;margin:6px 8px 0 0;display:flex;flex-direction:column;gap:4px;padding:5px 6px;background:var(--surface);border:1px solid var(--line2);border-radius:var(--r-md);box-shadow:var(--shl);font:var(--fs-sm)/1.3 var(--font);white-space:normal;min-width:0;max-width:calc(100% - 16px)}
+.cb-frow{display:flex;align-items:center;gap:4px}.cb-frow input{width:200px;min-width:0;flex:1;height:26px;padding:0 8px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--bg);color:var(--ink);font:var(--fs-sm) var(--mono)}
+.cb-frow input:focus{border-color:var(--accent);outline:0}.cb-frow input.bad{border-color:var(--bad)}.cb-sp{width:26px;flex:none}
+.cb-tg{height:24px;min-width:26px;padding:0 5px;border:1px solid transparent;border-radius:var(--r-sm);background:none;color:var(--mute);font:600 var(--fs-xs) var(--mono);cursor:pointer}.cb-tg:hover{color:var(--ink);background:var(--hover)}.cb-tg.on{color:var(--accent);border-color:var(--accent);background:var(--accentbg,transparent)}
+.cb-cnt{min-width:64px;text-align:center;color:var(--mute);white-space:nowrap}.cb-cnt.none{color:var(--bad)}
+.sq-panes>.nbj-pbody>.sq-qpane{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.sq-panes .nbj-tbar{min-width:0}.sq-panes.dnd .sq-tab{transition:box-shadow .08s}
+.sq-tab.dragged,.nbj-tbar .sq-tab.dragged{opacity:.4}
+.nbj-tbar .sq-tab{transition:box-shadow .08s,opacity .12s}
+.sqw .sq-panes.multi.sq-col .sq-qpane .sq-ed{height:min(var(--sq-edh,var(--sq-edh0)),40%);min-height:60px}.sq-panes.multi.sq-col .sq-params.dim{display:none}
+.sq-panes.multi.sq-row .sq-bar .btn.sm{padding-inline:8px}
+.nbj-marks mark{padding:0;margin:0;border:0;box-decoration-break:clone}

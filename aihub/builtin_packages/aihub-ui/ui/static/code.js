@@ -45,7 +45,7 @@ export function splitHl(s) {
 
 // every match of the find box: [start, end] pairs (capped), the regex used, or the error of a bad pattern
 const MAX_MATCH = 10000;
-function findAll(text, q, cs, rx) {
+export function findAll(text, q, cs, rx) {
   if (!q) return { m: [] };
   let re;
   try { re = new RegExp(rx ? q : q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gm" + (cs ? "" : "i")); } catch (e) { return { m: [], bad: e.message }; }

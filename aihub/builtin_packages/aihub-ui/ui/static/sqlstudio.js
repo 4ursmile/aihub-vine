@@ -3,11 +3,13 @@
 // Data: /api/sql/* (server.py -> aihubui/sqlstudio.py; queries run in a child Python of the connection's environment).
 import { html, useState, useEffect, useRef, useMemo, useCallback } from "./vendor/preact-htm.js";
 import { Ic } from "./icons.js";
-import { toast, guard, Seg, Switch, confirmBox, ask } from "./ui.js";
+import { toast, guard, Seg, Switch, confirmBox, ask, CtxMenu, menuAt } from "./ui.js";
+import { drag, normLay, filterLay, openLay, moveLay, splitLay, canSplit, joinLay, layGrid, gripDrag, barIndex, zoneSide } from "./panes.js";
 import { CodeBox } from "./codebox.js";
 import { sqlComplete, sqlSignature, SQL_WORDS, forgetSchema } from "./sqlintel.js";
 import { DataView } from "./dataviz.js";
 import { ImportDialog } from "./sqlimport.js";
+export { drag };
 
 const LS = { get(k, d) { try { const v = localStorage.getItem("sqls_" + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem("sqls_" + k, JSON.stringify(v)); } catch (e) { /* private mode */ } } };
 const uid = () => Math.random().toString(36).slice(2, 10);
@@ -61,21 +63,12 @@ function hl(sql) {
   return out;
 }
 
-// drag a splitter: f(dx, dy) on every move, done() once at the end; body classes stop text selection and iframes eating the pointer
-export function drag(e, axis, f, done) {
-  e.preventDefault(); const x0 = e.clientX, y0 = e.clientY, cls = axis === "y" ? "dragging-y" : "dragging";
-  document.body.classList.add(cls);
-  const mv = (m) => f(m.clientX - x0, m.clientY - y0);
-  const up = () => { document.body.classList.remove(cls); removeEventListener("pointermove", mv); removeEventListener("pointerup", up); removeEventListener("pointercancel", up); done && done(); };
-  addEventListener("pointermove", mv); addEventListener("pointerup", up); addEventListener("pointercancel", up);
-}
-
-function Editor({ value, onChange, onRun, conn, post }) {
+function Editor({ value, onChange, onRun, conn, post, hist }) {
   const complete = useMemo(() => sqlComplete(post, conn || ""), [conn]);
   const key = (e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); const t = e.target, sel = t.value.slice(t.selectionStart, t.selectionEnd); onRun(sel.trim() ? sel : null); } };
   const lines = value.split("\n").length;
   return html`<div class="sq-ed"><div class="sq-edscroll"><div class="sq-gut" aria-hidden="true">${Array.from({ length: Math.min(lines, 2000) }, (_, i) => html`<span>${i + 1}</span>`)}</div>
-    <${CodeBox} value=${value} onChange=${onChange} lang="sql" nowrap=${true} intel=${true} complete=${complete} words=${SQL_WORDS} signature=${sqlSignature} onKey=${key} label="Query editor" placeholder=${conn && conn.driver === "mongodb" ? "db.orders.find({}).limit(20)   (Ctrl/⌘ + Enter runs; a selection runs alone)" : "select * from …   (Ctrl/⌘ + Enter runs; a selection runs alone)"}/></div></div>`;
+    <${CodeBox} value=${value} onChange=${onChange} lang="sql" nowrap=${true} intel=${true} complete=${complete} words=${SQL_WORDS} signature=${sqlSignature} onKey=${key} hist=${hist} find=${true} label="Query editor" placeholder=${conn && conn.driver === "mongodb" ? "db.orders.find({}).limit(20)   (Ctrl/⌘ + Enter runs; a selection runs alone)" : "select * from …   (Ctrl/⌘ + Enter runs; a selection runs alone)"}/></div></div>`;
 }
 
 // ---------- result grid
@@ -292,88 +285,160 @@ function AskAi({ conns, conn, tab, res, post, apply }) {
     ${note && html`<div class="mute small sq-ainote">${note} <button class="ibtn sm" aria-label="Dismiss" onClick=${() => setNote("")}>${Ic("x", 11)}</button></div>`}</div>`;
 }
 
+// one pane of the Studio: the query of tab T (its bar, AI box, parameters, editor, results). Several panes show side by side or stacked.
+function QueryPane({ t, conns, post, api, res, busy, fx, hist, rootRef }) {
+  const [full, setFull] = useState(false), conn = conns.find((c) => c.id === t.conn) || null, F = fx.current;
+  useEffect(() => { if (!full) return; const k = (e) => { if (e.key === "Escape") setFull(false); }; addEventListener("keydown", k); return () => removeEventListener("keydown", k); }, [full]);
+  const names = useMemo(() => paramNames(t.sql), [t.sql]);
+  // the editor height is shared by the panes: a CSS variable on the Studio, set directly while you drag, kept once you let go
+  const dragEditor = (e) => {
+    const body = e.currentTarget.parentElement, ed = body && body.querySelector(".sq-ed"), root = rootRef.current; if (!ed || !root) return;
+    const h0 = ed.getBoundingClientRect().height, room = body.getBoundingClientRect().bottom - ed.getBoundingClientRect().top - 90; let h = h0;
+    drag(e, "y", (dx, dy) => { h = Math.max(80, Math.min(room, h0 + dy)); root.style.setProperty("--sq-edh", h + "px"); }, () => F.setEh(Math.round(h)));
+  };
+  const fullBtn = html`<button class="btn sm" title=${full ? "Back to the editor (Esc)" : "Show the results full page"} aria-pressed=${full} onClick=${() => setFull(!full)}>${Ic(full ? "x" : "expand", 12)} ${full ? "Exit full page" : "Full page"}</button>`;
+  const patch = (p) => F.patchT(t.id, p), run = (sel) => F.runT(t, sel);
+  return html`<div class="sq-bar"><select class="sq-conn" value=${t.conn} onChange=${(e) => patch({ conn: e.target.value })} aria-label="Connection"><option value="">Select a connection…</option>${conns.map((c) => html`<option value=${c.id}>${c.name}${c.readonly ? " (read-only)" : ""}</option>`)}</select>
+      ${busy ? html`<button class="btn bad" onClick=${() => F.stopT(t.id)}>${Ic("stop", 12)} Stop</button>` : html`<button class="btn acc" disabled=${!conn} onClick=${() => run()}>${Ic("play", 13)} Run <kbd>⌘↵</kbd></button>`}
+      <span class="mute small">${num(F.limit)} rows max</span><span class="grow"></span>
+      <button class="btn sm" disabled=${!conn} title="Import a CSV, JSON or Excel file into a table" onClick=${() => F.setImp(true)}>${Ic("upload", 13)} Import</button>
+      <button class="btn sm" title="Add a :parameter to the query" onClick=${() => F.addParamT(t)}>${Ic("sliders", 13)} Parameter</button>
+      <button class="btn sm" title="Save as a SQL file (parameters, connection) that a work node can run" onClick=${() => F.saveFileT(t)}>${Ic("save", 13)} Save${t.file ? "" : " as file"}</button>
+      <button class="btn sm" title="Rename this tab (or double-click the tab)" aria-label="Rename" onClick=${() => F.renameT(t)}>${Ic("edit", 13)}</button></div>
+    <${AskAi} conns=${conns} conn=${conn} tab=${t} res=${res} post=${post} apply=${(r, mode) => F.applyAiT(t, r, mode)}/>
+    ${names.length === 0 && html`<div class="sq-params dim"><span class="mute small">${Ic("sliders", 13)} Parameters</span><span class="mute small grow">Type <code>:name</code> in the query (e.g. <code>where id = :id</code>) and a value box appears here.</span><button class="btn sm" onClick=${() => F.addParamT(t)}>${Ic("plus", 12)} Add parameter</button></div>`}
+    ${names.length > 0 && html`<div class="sq-params"><span class="mute small">${Ic("sliders", 13)} Parameters</span>${names.map((n) => html`<label class="sq-pm" key=${n}><code>:${n}</code><input value=${(t.params || {})[n] ?? ""} placeholder="value" onInput=${(e) => patch({ params: { ...(t.params || {}), [n]: e.target.value } })} aria-label=${"Parameter " + n}/></label>`)}
+      <span class="mute small grow">Bound safely by the driver. Save the file to keep these values as defaults; a work node can override them.</span></div>`}
+    <${Editor} value=${t.sql} onChange=${(v) => patch({ sql: v })} onRun=${run} conn=${conn} post=${post} hist=${hist}/>
+    <div class="sq-hgrip" role="separator" aria-orientation="horizontal" title="Drag to resize the editor and results (double-click to reset)" onPointerDown=${dragEditor} onDblClick=${() => F.setEh(0)}></div>
+    <div class=${"sq-out" + (full ? " sq-full" : "")}>${!busy && (full || res) && !(res && res.ok && res.columns.length) && html`<div class="sq-fullbar"><span class="grow"></span>${fullBtn}</div>`}${busy && html`<div class="sq-load"><i class="spin"></i> Running…<button class="btn sm" onClick=${() => F.stopT(t.id)}>Stop</button></div>`}
+      ${!busy && !res && html`<div class="sq-empty big">${Ic("table", 26)}<div>Results appear here</div><div class="mute small">Double-click a table in the tree to preview it.</div></div>`}
+      ${!busy && res && res.ok && (res.columns.length ? html`<${DataView} res=${res} spec=${t.viz} onSpec=${(v) => patch({ viz: v })} table=${html`<${Grid} res=${res} name=${(conn && conn.name) || "result"}/>`} extra=${fullBtn}/>` : html`<div class="sq-test ok" style="margin:14px">${Ic("check", 15)} Done${res.rowcount != null && res.rowcount >= 0 ? " · " + num(res.rowcount) + " row" + (res.rowcount === 1 ? "" : "s") + " affected" : ""} · ${res.ms} ms</div>`)}
+      ${!busy && res && !res.ok && (res.missing ? html`<div class="sq-errbox"><${MissingHint} info=${res} env=${conn ? conn.env : ""} api=${api} post=${post} onDone=${() => run()}/></div>`
+        : html`<div class="sq-errbox"><div class="sq-test bad">${Ic("alert", 15)} <span>${res.error}</span></div></div>`)}</div>`;
+}
+
+const SQTAB = "application/x-sq-tab";
+// the pane layout over the tabs: every tab sits in one pane (a tab missing from the layout joins the active pane, a closed one leaves it)
+const fixLay = (l, tabs) => {
+  const ids = new Set(tabs.map((t) => t.id)), n = normLay(filterLay(normLay(l), (id) => ids.has(id))), had = new Set(n.panes.flatMap((p) => p.tabs));
+  const miss = tabs.filter((t) => !had.has(t.id)).map((t) => t.id);
+  return miss.length ? normLay({ ...n, panes: n.panes.map((p, i) => (i === n.act ? { tabs: [...p.tabs, ...miss], cur: p.cur || miss[miss.length - 1] } : p)) }) : n;
+};
 function Studio({ conns, post, api, envs, go, init }) {
   const [tabs, setTabs] = useState(() => { const t = LS.get("tabs", null); return Array.isArray(t) && t.length ? t : [{ id: uid(), name: "Query 1", sql: "", conn: "" }]; });
-  const [cur, setCur] = useState(() => { const c = LS.get("cur", ""); return c; });
-  const [results, setResults] = useState({}), [running, setRunning] = useState({}), [limit, setLimit] = useState(LS.get("limit", 1000)), [hist, setHist] = useState(() => LS.get("hist", [])), [showHist, setShowHist] = useState(false);
+  const [layS, setLayS] = useState(() => LS.get("lay", null) || { panes: [{ tabs: [], cur: LS.get("cur", "") }] });
+  const lay = useMemo(() => fixLay(layS, tabs), [layS, tabs]), tabsRef = useRef(tabs); tabsRef.current = tabs;
+  const L = (f) => setLayS((l) => { const b = fixLay(l, tabsRef.current); return normLay(f(b) || b); });
+  const [results, setResults] = useState({}), [running, setRunning] = useState({}), [limit, setLimit] = useState(LS.get("limit", 1000)), [hist, setHist] = useState(() => LS.get("hist", []));
   const [files, setFiles] = useState([]), [panel, setPanelS] = useState(() => LS.get("panel", "schema")), setPanel = (v) => { setPanelS(v); LS.set("panel", v); };
   const [imp, setImp] = useState(false), [bump, setBump] = useState(0), pendingRun = useRef("");   // import dialog, tree refresh, query to run once its new tab is current
-  const [pw, setPw] = useState(() => LS.get("pw", 280)), [eh, setEh] = useState(() => LS.get("eh", 0)), [full, setFull] = useState(false), mainRef = useRef(), edRef = useRef(0);   // side panel width, editor height (0 = default), results full page
-  useEffect(() => { if (!full) return; const k = (e) => { if (e.key === "Escape") setFull(false); }; addEventListener("keydown", k); return () => removeEventListener("keydown", k); }, [full]);
+  const [pw, setPw] = useState(() => LS.get("pw", 280)), [eh, setEhS] = useState(() => LS.get("eh", 0)), mainRef = useRef(), rootRef = useRef(), hists = useRef({});   // side panel width, editor height (0 = default)
+  const setEh = (h) => { setEhS(h); LS.set("eh", h); if (rootRef.current) rootRef.current.style.removeProperty("--sq-edh"); };
   const dragPanel = (e) => { const w0 = pw; let w = w0; drag(e, "x", (dx) => setPw((w = Math.max(200, Math.min(Math.min(640, innerWidth * 0.5), w0 + dx)))), () => LS.set("pw", Math.round(w))); };
-  const dragEditor = (e) => { const m = mainRef.current, ed = m && m.querySelector(".sq-ed"); if (!ed) return; const h0 = ed.getBoundingClientRect().height, room = m.getBoundingClientRect().bottom - ed.getBoundingClientRect().top - 90; let h = h0;
-    drag(e, "y", (dx, dy) => setEh((h = Math.max(80, Math.min(room, h0 + dy)))), () => LS.set("eh", Math.round(h))); };
   const loadFiles = useCallback(() => api("sql/files").then((r) => setFiles(r.files || [])).catch(() => {}), []);
   useEffect(() => { loadFiles(); }, []);
-  const runId = useRef({}), scope = useRef({}), tab = tabs.find((t) => t.id === cur) || tabs[0];
+  const runId = useRef({}), scope = useRef({});
+  const tab = tabs.find((t) => t.id === lay.panes[lay.act].cur) || tabs[0];
   useEffect(() => { const w = setTimeout(() => LS.set("tabs", tabs.map((t) => ({ id: t.id, name: t.name, sql: t.sql, conn: t.conn, params: t.params || {}, file: t.file || "", viz: t.viz || undefined }))), 400); return () => clearTimeout(w); }, [tabs]);       // not on every keystroke
-  useEffect(() => { LS.set("cur", tab.id); }, [tab.id]);
+  const layKey = JSON.stringify(lay);
+  useEffect(() => { LS.set("lay", lay); LS.set("cur", tab.id); }, [layKey, tab.id]);
   useEffect(() => { LS.set("limit", limit); }, [limit]);
   useEffect(() => { if (init && conns.some((c) => c.id === init)) patch({ conn: init }); }, [init]);
   const conn = conns.find((c) => c.id === tab.conn) || null;
+  const show = (id, pane) => L((l) => openLay(l, id, pane));
+  const newTab = (t, pane) => { setTabs((ts) => [...ts, t]); show(t.id, pane); };
   // SQL handed over from a chat block: a new tab on the connection named in its `-- conn:` line
   const takeInbox = useCallback(() => {
     let m = null; try { m = JSON.parse(localStorage.getItem("sqls_inbox") || "null"); localStorage.removeItem("sqls_inbox"); } catch (e) { /* none */ }
     if (!m || !m.sql || Date.now() - m.at > 60000) return;
     const cm = m.sql.match(/^\s*--\s*conn:\s*(.+)/i), nm = cm ? cm[1].trim().toLowerCase() : "";
     const c = nm && conns.find((x) => x.id === nm || x.name.toLowerCase() === nm);
-    const t = { id: uid(), name: "From chat", sql: m.sql.trim() + "\n", conn: c ? c.id : tab.conn };
-    setTabs((ts) => [...ts, t]); setCur(t.id); toast(c ? "Opened on " + c.name : "Opened in a new tab");
+    newTab({ id: uid(), name: "From chat", sql: m.sql.trim() + "\n", conn: c ? c.id : tab.conn }); toast(c ? "Opened on " + c.name : "Opened in a new tab");
   }, [conns, tab.conn]);
   useEffect(() => { if (conns.length) takeInbox(); }, [conns.length]);
   useEffect(() => { addEventListener("sqlstudio:inbox", takeInbox); return () => removeEventListener("sqlstudio:inbox", takeInbox); }, [takeInbox]);
   useEffect(() => { if (!tab.conn && conns.length) patch({ conn: conns[0].id }); }, [conns, tab.id, tab.conn]);
-  const patch = (p) => setTabs((ts) => ts.map((t) => (t.id === tab.id ? { ...t, ...p } : t)));
-  const addTab = (sql = "", name) => { const t = { id: uid(), name: name || "Query " + (tabs.length + 1), sql, conn: tab.conn }; setTabs((ts) => [...ts, t]); setCur(t.id); };
-  const closeTab = (id) => { if (tabs.length === 1) { patch({ sql: "", name: "Query 1" }); setResults((r) => ({ ...r, [id]: null })); return; } const i = tabs.findIndex((t) => t.id === id); const rest = tabs.filter((t) => t.id !== id); setTabs(rest); if (cur === id || tab.id === id) setCur(rest[Math.max(0, i - 1)].id); };
+  const patchT = (id, p) => setTabs((ts) => ts.map((t) => (t.id === id ? { ...t, ...p } : t)));
+  const patch = (p) => patchT(tab.id, p);
+  const addTab = (sql = "", name, pane) => newTab({ id: uid(), name: name || "Query " + (tabs.length + 1), sql, conn: tab.conn }, pane);
+  const closeTab = (id) => {
+    if (tabs.length === 1) { patch({ sql: "", name: "Query 1" }); setResults((r) => ({ ...r, [id]: null })); return; }
+    L((l) => ({ ...l, panes: l.panes.map((p) => { const i = p.tabs.indexOf(id); if (i < 0) return p; const rest = p.tabs.filter((x) => x !== id); return { tabs: rest, cur: p.cur === id ? rest[Math.max(0, i - 1)] || "" : p.cur }; }) }));
+    setTabs((ts) => ts.filter((t) => t.id !== id)); delete hists.current[id];
+  };
   const insert = (txt) => patch({ sql: tab.sql + (tab.sql && !/\s$/.test(tab.sql) ? " " : "") + txt });
-  const run = guard(async (sel) => {
-    const sql = (sel != null ? sel : tab.sql).trim(); const id = tab.id;
-    if (!conn) return toast("Pick a connection first");
+  const runT = guard(async (t, sel) => {
+    const sql = (sel != null ? sel : t.sql).trim(), id = t.id, c = conns.find((x) => x.id === t.conn);
+    if (!c) return toast("Pick a connection first");
     if (!sql) return toast("Write a statement first");
     const rid = uid(); runId.current[id] = rid; setRunning((r) => ({ ...r, [id]: true })); setResults((r) => ({ ...r, [id]: null }));
-    setHist((h) => { const n = [{ sql, conn: conn.id, name: conn.name, at: Date.now() }, ...h.filter((x) => x.sql !== sql)].slice(0, 60); LS.set("hist", n); return n; });
-    try { const r = await post("sql/run", { id: conn.id, sql, limit, run: rid, params: usedParams(sel != null ? sel : tab.sql), ...(scope.current[conn.id] || {}) }); setResults((x) => ({ ...x, [id]: r })); }
+    setHist((h) => { const n = [{ sql, conn: c.id, name: c.name, at: Date.now() }, ...h.filter((x) => x.sql !== sql)].slice(0, 60); LS.set("hist", n); return n; });
+    const params = {}; for (const n of paramNames(sel != null ? sel : t.sql)) params[n] = (t.params || {})[n] ?? "";
+    try { const r = await post("sql/run", { id: c.id, sql, limit, run: rid, params, ...(scope.current[c.id] || {}) }); setResults((x) => ({ ...x, [id]: r })); }
     catch (e) { setResults((x) => ({ ...x, [id]: { ok: false, error: e.message } })); }
     finally { setRunning((r) => ({ ...r, [id]: false })); }
   });
+  const run = (sel) => runT(tab, sel);
   useEffect(() => { const q = pendingRun.current; if (q && tab.sql === q) { pendingRun.current = ""; run(q); } }, [tab.id]);
-  const names = useMemo(() => paramNames(tab.sql), [tab.sql]);
-  const usedParams = (sql) => { const o = {}; for (const n of paramNames(sql)) o[n] = (tab.params || {})[n] ?? ""; return o; };
-  const setParam = (n, v) => patch({ params: { ...(tab.params || {}), [n]: v } });
   // Save = a named SQL file with its connection and parameter values as defaults; the "SQL file" work node runs it and may override the parameters
-  const saveFile = guard(async () => {
-    if (!tab.sql.trim()) return toast("Write a statement first");
-    let name = tab.file ? tab.name : "";
-    if (!name || /^(Query \d+|From chat|AI query)$/.test(name)) { const v = await ask({ title: "Save SQL file", submit: "Save", fields: [{ name: "name", label: "Name", type: "text", value: /^(Query \d+|From chat|AI query)$/.test(tab.name) ? "" : tab.name }] }); if (!v || !v.name.trim()) return; name = v.name.trim(); }
-    const r = await post("sql/file/save", { file: { id: tab.file || undefined, name, sql: tab.sql, conn: tab.conn, params: names.map((n) => ({ name: n, value: String((tab.params || {})[n] ?? "") })) } });
-    patch({ file: r.file.id, name: r.file.name }); loadFiles(); toast("Saved " + r.file.name + (names.length ? " with " + names.length + " parameter" + (names.length === 1 ? "" : "s") : ""));
+  const saveFileT = guard(async (t) => {
+    if (!t.sql.trim()) return toast("Write a statement first");
+    let name = t.file ? t.name : "";
+    if (!name || /^(Query \d+|From chat|AI query)$/.test(name)) { const v = await ask({ title: "Save SQL file", submit: "Save", fields: [{ name: "name", label: "Name", type: "text", value: /^(Query \d+|From chat|AI query)$/.test(t.name) ? "" : t.name }] }); if (!v || !v.name.trim()) return; name = v.name.trim(); }
+    const names = paramNames(t.sql);
+    const r = await post("sql/file/save", { file: { id: t.file || undefined, name, sql: t.sql, conn: t.conn, params: names.map((n) => ({ name: n, value: String((t.params || {})[n] ?? "") })) } });
+    patchT(t.id, { file: r.file.id, name: r.file.name }); loadFiles(); toast("Saved " + r.file.name + (names.length ? " with " + names.length + " parameter" + (names.length === 1 ? "" : "s") : ""));
   });
   const openFile = (f) => {
     const ex = tabs.find((t) => t.file === f.id);
-    if (ex) { setCur(ex.id); return; }
-    const t = { id: uid(), name: f.name, sql: f.sql, conn: conns.some((c) => c.id === f.conn) ? f.conn : tab.conn, params: Object.fromEntries((f.params || []).map((p) => [p.name, p.value])), file: f.id };
-    setTabs((ts) => [...ts, t]); setCur(t.id);
+    if (ex) { show(ex.id); return; }
+    newTab({ id: uid(), name: f.name, sql: f.sql, conn: conns.some((c) => c.id === f.conn) ? f.conn : tab.conn, params: Object.fromEntries((f.params || []).map((p) => [p.name, p.value])), file: f.id });
   };
   const delFile = guard(async (f) => { if (!(await confirmBox({ title: "Delete " + f.name + "?", text: "Works that use this file will fail until it is saved again.", ok: "Delete", danger: true }))) return; await post("sql/file/delete", { id: f.id }); loadFiles(); });
-  const stop = () => post("sql/cancel", { run: runId.current[tab.id] }).catch(() => {});
-  const res = results[tab.id], busy = !!running[tab.id];
-  // AI answer: an empty editor is filled; a fix replaces the SQL (the old one goes to History); anything else opens a new tab, nothing is lost
-  const applyAi = (r, mode) => {
-    const cid = r.conn && conns.some((c) => c.id === r.conn) ? r.conn : tab.conn;
-    if (mode === "fix" && tab.sql.trim()) { setHist((h) => { const n = [{ sql: tab.sql, conn: tab.conn, name: (conn && conn.name) || "", at: Date.now() }, ...h].slice(0, 60); LS.set("hist", n); return n; }); patch({ sql: r.sql + "\n", conn: cid }); }
-    else if (!tab.sql.trim()) patch({ sql: r.sql + "\n", conn: cid });
-    else { const t = { id: uid(), name: "AI query", sql: r.sql + "\n", conn: cid }; setTabs((ts) => [...ts, t]); setCur(t.id); }
+  const stopT = (id) => post("sql/cancel", { run: runId.current[id] }).catch(() => {});
+  // AI answer: an empty editor is filled; a fix replaces the SQL (the old one goes to History, and Undo in the editor brings it back); anything else opens a new tab, nothing is lost
+  const applyAiT = (t, r, mode) => {
+    const cid = r.conn && conns.some((c) => c.id === r.conn) ? r.conn : t.conn;
+    if (mode === "fix" && t.sql.trim()) { setHist((h) => { const n = [{ sql: t.sql, conn: t.conn, name: (conns.find((c) => c.id === t.conn) || {}).name || "", at: Date.now() }, ...h].slice(0, 60); LS.set("hist", n); return n; }); patchT(t.id, { sql: r.sql + "\n", conn: cid }); }
+    else if (!t.sql.trim()) patchT(t.id, { sql: r.sql + "\n", conn: cid });
+    else newTab({ id: uid(), name: "AI query", sql: r.sql + "\n", conn: cid });
   };
+  const addParamT = guard(async (t) => { const v = await ask({ title: "Add a parameter", submit: "Insert", fields: [{ name: "name", label: "Name (letters, digits, _)", type: "text", value: "" }] }); const n = v && v.name.trim().replace(/[^A-Za-z0-9_]/g, "_"); if (!n) return; patchT(t.id, { sql: t.sql + (t.sql && !/\s$/.test(t.sql) ? " " : "") + ":" + n }); });
+  const renameT = guard(async (t) => { const v = await ask({ title: "Rename tab", submit: "Rename", fields: [{ name: "name", label: "Name", type: "text", value: t.name }] }); if (v && v.name.trim()) patchT(t.id, { name: v.name.trim().slice(0, 40) }); });
   const open = (t, schema, catalog) => {
     const mongo = conn && conn.driver === "mongodb", nm = catalog ? [catalog, schema, t.name].filter(Boolean).join(".") : (schema && (!(conn && conn.database) || !/^(main|public|dbo)$/i.test(schema)) ? schema + "." : "") + t.name;
     const q = mongo ? "db." + (/^[A-Za-z_]\w*$/.test(t.name) ? t.name : 'getCollection("' + t.name + '")') + ".find({}).limit(100)" : "select * from " + nm + " limit 100";
     patch({ sql: q }); setTimeout(() => run(q), 0);
   };
+  const fx = useRef(null);
+  fx.current = { patchT, runT, stopT, saveFileT, applyAiT, addParamT, renameT, setImp, setEh, limit };
+  // ---- tabs: drag one along a tab bar to reorder, onto another pane's bar to move it, onto a pane's edge to split, its middle to move into it
+  const [dnd, setDnd] = useState(""), [tdrop, setTdrop] = useState(null), [zone, setZone] = useState(null), [tctx, setTctx] = useState(null);
+  const endDnd = () => { setDnd(""); setTdrop(null); setZone(null); };
+  const dragOk = (e) => [...(e.dataTransfer.types || [])].includes(SQTAB);
+  const barOver = (i) => (e) => { if (!dragOk(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = "move"; const idx = barIndex(e, e.currentTarget); if (!tdrop || tdrop.pane !== i || tdrop.idx !== idx) setTdrop({ pane: i, idx }); };
+  const barDrop = (i) => (e) => { const id = e.dataTransfer.getData(SQTAB); if (!id) return; e.preventDefault(); const idx = tdrop && tdrop.pane === i ? tdrop.idx : null; L((l) => moveLay(l, id, i, idx)); endDnd(); };
+  const zoneOver = (i) => (e) => { if (!dragOk(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = "move"; const side = zoneSide(e, e.currentTarget, lay); if (!zone || zone.pane !== i || zone.side !== side) setZone({ pane: i, side }); };
+  const zoneDrop = (i) => (e) => { const id = e.dataTransfer.getData(SQTAB); if (!id) return; e.preventDefault(); const side = zone && zone.pane === i ? zone.side : "center"; L((l) => (side === "center" ? moveLay(l, id, i) : splitLay(l, id, i, side) || moveLay(l, id, i))); endDnd(); };
+  const tabItems = (id) => {
+    const i = lay.panes.findIndex((p) => p.tabs.includes(id)), pn = lay.panes[i], t = tabs.find((x) => x.id === id); if (!pn || !t) return [];
+    const solo = pn.tabs.length < 2, n = lay.panes.length;
+    return [["Split right", "splitr", "", solo || !canSplit(lay, "right"), () => L((l) => splitLay(l, id, i, "right"))], ["Split down", "splitd", "", solo || !canSplit(lay, "bottom"), () => L((l) => splitLay(l, id, i, "bottom"))],
+      n > 1 && ["Move to the next pane", "right", "", false, () => L((l) => moveLay(l, id, (i + 1) % n))], n > 1 && ["Join all panes", "layers", "", false, () => L(joinLay)],
+      "-", ["Rename…", "edit", "", false, () => renameT(t)], ["Duplicate", "copy", "", false, () => newTab({ ...t, id: uid(), name: t.name + " copy", file: "" }, i)],
+      "-", ["Close other tabs", "x", "", solo, () => pn.tabs.filter((x) => x !== id).forEach(closeTab)], ["Close tab", "x", "", false, () => closeTab(id)]];
+  };
+  const tabEl = (id, i, ti) => {
+    const t = tabs.find((x) => x.id === id); if (!t) return null;
+    const on = lay.panes[i].cur === id, pn = lay.panes[i];
+    return html`<div key=${id} role="tab" aria-selected=${on} draggable="true" title=${t.name + " · drag to move or split, double-click to rename"} class=${"sq-tab" + (on ? " on" : "") + (tdrop && tdrop.pane === i && tdrop.idx === ti ? " dropb" : tdrop && tdrop.pane === i && ti === pn.tabs.length - 1 && tdrop.idx > ti ? " dropa" : "") + (dnd === id ? " dragged" : "")}
+      onDragStart=${(e) => { e.dataTransfer.setData(SQTAB, id); e.dataTransfer.effectAllowed = "move"; setTimeout(() => setDnd(id), 0); }} onDragEnd=${endDnd}
+      onClick=${() => show(id, i)} onDblClick=${() => renameT(t)} onAuxClick=${(e) => { if (e.button === 1) { e.preventDefault(); closeTab(id); } }} onContextMenu=${(e) => { e.preventDefault(); setTctx({ at: menuAt(e), id }); }}>
+      ${running[id] ? html`<i class="spin"></i>` : Ic("code", 12)}<span class="sq-ell">${t.name}</span><button class="ibtn sm" aria-label="Close tab" onClick=${(e) => { e.stopPropagation(); closeTab(id); }}>${Ic("x", 11)}</button></div>`;
+  };
   if (!conns.length) return html`<div class="sq-pane setup"><div class="sq-hero">${Ic("database", 34)}<h3>No connection yet</h3><p class="mute">Add a database to start writing SQL.</p><button class="btn acc" onClick=${() => go("connections")}>${Ic("plus", 14)} New connection</button></div></div>`;
   const rail = (id, icon, title) => html`<button class=${"nbj-rb" + (panel === id ? " on" : "")} title=${title} aria-label=${title} aria-pressed=${panel === id} onClick=${() => setPanel(panel === id ? "" : id)}>${Ic(icon, 20)}</button>`;
-  const addParam = guard(async () => { const v = await ask({ title: "Add a parameter", submit: "Insert", fields: [{ name: "name", label: "Name (letters, digits, _)", type: "text", value: "" }] }); const n = v && v.name.trim().replace(/[^A-Za-z0-9_]/g, "_"); if (!n) return; insert(":" + n); });
-  const fullBtn = html`<button class="btn sm" title=${full ? "Back to the editor (Esc)" : "Show the results full page"} aria-pressed=${full} onClick=${() => setFull(!full)}>${Ic(full ? "x" : "expand", 12)} ${full ? "Exit full page" : "Full page"}</button>`;
   const close = html`<span class="grow"></span><button class="ibtn sm" title="Close panel" aria-label="Close panel" onClick=${() => setPanel("")}>${Ic("x", 14)}</button>`;
   const imported = (name) => {
     setImp(false); setBump((b) => b + 1); forgetSchema(conn.id);
@@ -381,7 +446,8 @@ function Studio({ conns, post, api, envs, go, init }) {
     const q = conn.driver === "mongodb" ? "db." + (/^[A-Za-z_]\w*$/.test(name) ? name : 'getCollection("' + name + '")') + ".find({}).limit(100)" : "select * from " + nm + " limit 100";
     addTab(q, name); pendingRun.current = q;
   };
-  return html`${imp && conn && html`<${ImportDialog} conn=${conn} scope=${scope.current[conn.id]} post=${post} close=${() => setImp(false)} done=${imported}/>`}<div class=${"nbj-ws2 sqw" + (panel ? "" : " nopanel")} style=${"--sq-pw:" + pw + "px" + (eh ? ";--sq-edh:" + eh + "px" : "")}>
+  const g = layGrid(lay), NP = lay.panes.length;
+  return html`${imp && conn && html`<${ImportDialog} conn=${conn} scope=${scope.current[conn.id]} post=${post} close=${() => setImp(false)} done=${imported}/>`}<div ref=${rootRef} class=${"nbj-ws2 sqw" + (panel ? "" : " nopanel")} style=${"--sq-pw:" + pw + "px" + (eh ? ";--sq-edh:" + eh + "px" : "")}>
     ${panel && html`<div class="sq-vgrip" style=${"left:" + (77 + pw) + "px"} role="separator" aria-orientation="vertical" title="Drag to resize the panel (double-click to reset)" onPointerDown=${dragPanel} onDblClick=${() => { setPw(280); LS.set("pw", 280); }}></div>`}
     <div class="nbj-rail">${rail("schema", "database", "Schema")}${rail("files", "file", "Saved SQL files")}${rail("hist", "clock", "History")}<span class="nbj-rsep"></span>${rail("set", "sliders", "Settings: connection and rows")}</div>
     ${panel === "schema" && html`<aside class="nbj-panel" aria-label="Schema"><${Tree} conn=${tab.conn} nodb=${!(conn && conn.database)} env=${conn ? conn.env : ""} api=${api} post=${post} onInsert=${insert} onOpen=${open} onScope=${(id, sc) => { scope.current[id] = sc; }} head=${close} bump=${bump}/></aside>`}
@@ -390,7 +456,7 @@ function Studio({ conns, post, api, envs, go, init }) {
         ${files.map((f) => html`<div class="nbj-srow sqf" key=${f.id}><button class="sqf-o" onClick=${() => openFile(f)}><span class="nbj-fn"><span class="sq-ell">${f.name}</span><small>${(f.params || []).length ? (f.params || []).map((q) => ":" + q.name).join(" ") + " · " : ""}${(conns.find((c) => c.id === f.conn) || {}).name || "no connection"}</small></span></button><button class="ibtn sm" aria-label="Delete" onClick=${() => delFile(f)}>${Ic("trash", 12)}</button></div>`)}</div></aside>`}
     ${panel === "hist" && html`<aside class="nbj-panel" aria-label="History"><div class="nbj-ph"><b>History</b>${close}</div>
       <div class="nbj-list">${!hist.length && html`<p class="mute small" style="padding:10px 8px">Nothing yet.</p>`}
-        ${hist.map((h) => html`<button class="nbj-srow" onClick=${() => patch({ sql: h.sql, conn: conns.some((c) => c.id === h.conn) ? h.conn : tab.conn })}><span class="nbj-fn"><code class="sq-ell">${h.sql.replace(/\s+/g, " ").slice(0, 80)}</code><small>${h.name} · ${new Date(h.at).toLocaleString()}</small></span></button>`)}
+        ${hist.map((h) => html`<button class="nbj-srow" title="Put this query in the editor (Undo there brings yours back)" onClick=${() => patch({ sql: h.sql, conn: conns.some((c) => c.id === h.conn) ? h.conn : tab.conn })}><span class="nbj-fn"><code class="sq-ell">${h.sql.replace(/\s+/g, " ").slice(0, 80)}</code><small>${h.name} · ${new Date(h.at).toLocaleString()}</small></span></button>`)}
         ${hist.length > 0 && html`<button class="btn sm nbj-manage" onClick=${() => { setHist([]); LS.set("hist", []); }}>Clear history</button>`}</div></aside>`}
     ${panel === "set" && html`<aside class="nbj-panel" aria-label="Settings"><div class="nbj-ph"><b>Settings</b>${close}</div>
       <div class="nbj-list nbj-setbody"><h6 class="nbj-sec">Connection <span>${conns.length}</span></h6>
@@ -398,26 +464,17 @@ function Studio({ conns, post, api, envs, go, init }) {
         <button class="btn sm nbj-manage" onClick=${() => go("connections")}>${Ic("plus", 12)} Add or edit connections</button>
         <h6 class="nbj-sec">Results</h6>
         <label class="nbj-srow" style="cursor:default"><span class="nbj-fn"><span>Row limit</span><small>Rows fetched per query</small></span><select value=${limit} onChange=${(e) => setLimit(+e.target.value)} aria-label="Row limit">${[100, 500, 1000, 5000, 20000, 50000].map((n) => html`<option value=${n}>${num(n)}</option>`)}</select></label></div></aside>`}
-    <section class="nbj-main" ref=${mainRef}><div class="sq-tabs" role="tablist">${tabs.map((t) => html`<div key=${t.id} role="tab" aria-selected=${t.id === tab.id} class=${"sq-tab" + (t.id === tab.id ? " on" : "")} onClick=${() => setCur(t.id)}>${running[t.id] ? html`<i class="spin"></i>` : Ic("code", 12)}<span class="sq-ell">${t.name}</span><button class="ibtn sm" aria-label="Close tab" onClick=${(e) => { e.stopPropagation(); closeTab(t.id); }}>${Ic("x", 11)}</button></div>`)}
-        <button class="ibtn" title="New query tab" aria-label="New query tab" onClick=${() => addTab()}>${Ic("plus", 14)}</button></div>
-      <div class="sq-bar"><select class="sq-conn" value=${tab.conn} onChange=${(e) => patch({ conn: e.target.value })} aria-label="Connection"><option value="">Select a connection…</option>${conns.map((c) => html`<option value=${c.id}>${c.name}${c.readonly ? " (read-only)" : ""}</option>`)}</select>
-        ${busy ? html`<button class="btn bad" onClick=${stop}>${Ic("stop", 12)} Stop</button>` : html`<button class="btn acc" disabled=${!conn} onClick=${() => run()}>${Ic("play", 13)} Run <kbd>⌘↵</kbd></button>`}
-        <span class="mute small">${num(limit)} rows max</span><span class="grow"></span>
-        <button class="btn sm" disabled=${!conn} title="Import a CSV, JSON or Excel file into a table" onClick=${() => setImp(true)}>${Ic("upload", 13)} Import</button>
-        <button class="btn sm" title="Add a :parameter to the query" onClick=${addParam}>${Ic("sliders", 13)} Parameter</button>
-        <button class="btn sm" title="Save as a SQL file (parameters, connection) that a work node can run" onClick=${saveFile}>${Ic("save", 13)} Save${tab.file ? "" : " as file"}</button>
-        <button class="btn sm" title="Rename this tab" aria-label="Rename" onClick=${guard(async () => { const n = prompt("Tab name", tab.name); if (n && n.trim()) patch({ name: n.trim().slice(0, 40) }); })}>${Ic("edit", 13)}</button></div>
-      <${AskAi} conns=${conns} conn=${conn} tab=${tab} res=${res} post=${post} apply=${applyAi}/>
-      ${names.length === 0 && html`<div class="sq-params dim"><span class="mute small">${Ic("sliders", 13)} Parameters</span><span class="mute small grow">Type <code>:name</code> in the query (e.g. <code>where id = :id</code>) and a value box appears here.</span><button class="btn sm" onClick=${addParam}>${Ic("plus", 12)} Add parameter</button></div>`}
-      ${names.length > 0 && html`<div class="sq-params"><span class="mute small">${Ic("sliders", 13)} Parameters</span>${names.map((n) => html`<label class="sq-pm" key=${n}><code>:${n}</code><input value=${(tab.params || {})[n] ?? ""} placeholder="value" onInput=${(e) => setParam(n, e.target.value)} aria-label=${"Parameter " + n}/></label>`)}
-        <span class="mute small grow">Bound safely by the driver. Save the file to keep these values as defaults; a work node can override them.</span></div>`}
-      <${Editor} value=${tab.sql} onChange=${(v) => patch({ sql: v })} onRun=${run} conn=${conn} post=${post}/>
-      <div class="sq-hgrip" role="separator" aria-orientation="horizontal" title="Drag to resize the editor and results (double-click to reset)" onPointerDown=${dragEditor} onDblClick=${() => { setEh(0); LS.set("eh", 0); }}></div>
-      <div class=${"sq-out" + (full ? " sq-full" : "")}>${!busy && (full || res) && !(res && res.ok && res.columns.length) && html`<div class="sq-fullbar"><span class="grow"></span>${fullBtn}</div>`}${busy && html`<div class="sq-load"><i class="spin"></i> Running…<button class="btn sm" onClick=${stop}>Stop</button></div>`}
-        ${!busy && !res && html`<div class="sq-empty big">${Ic("table", 26)}<div>Results appear here</div><div class="mute small">Double-click a table in the tree to preview it.</div></div>`}
-        ${!busy && res && res.ok && (res.columns.length ? html`<${DataView} res=${res} spec=${tab.viz} onSpec=${(v) => patch({ viz: v })} table=${html`<${Grid} res=${res} name=${(conn && conn.name) || "result"}/>`} extra=${fullBtn}/>` : html`<div class="sq-test ok" style="margin:14px">${Ic("check", 15)} Done${res.rowcount != null && res.rowcount >= 0 ? " · " + num(res.rowcount) + " row" + (res.rowcount === 1 ? "" : "s") + " affected" : ""} · ${res.ms} ms</div>`)}
-        ${!busy && res && !res.ok && (res.missing ? html`<div class="sq-errbox"><${MissingHint} info=${res} env=${conn ? conn.env : ""} api=${api} post=${post} onDone=${() => run()}/></div>`
-          : html`<div class="sq-errbox"><div class="sq-test bad">${Ic("alert", 15)} <span>${res.error}</span></div></div>`)}</div></section></div>`;
+    <section ref=${mainRef} class=${"nbj-main nbj-panes sq-panes sq-" + lay.dir + (NP > 1 ? " multi" : "") + (dnd ? " dnd" : "")} style=${g.style}>
+      <div class="nbj-pchrome">${lay.panes.map((pn, i) => html`<div key=${"b" + i} class=${"sq-tabs nbj-tbar" + (NP > 1 && i === lay.act ? " act" : "") + (tdrop && tdrop.pane === i && tdrop.idx >= pn.tabs.length ? " dropend" : "")} style=${g.area(i, 1)} role="tablist"
+          onDragOver=${barOver(i)} onDragLeave=${(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setTdrop(null); }} onDrop=${barDrop(i)}>
+          ${pn.tabs.map((id, ti) => tabEl(id, i, ti))}<button class="ibtn" title="New query tab" aria-label="New query tab" onClick=${() => addTab("", null, i)}>${Ic("plus", 14)}</button></div>`)}
+        ${lay.panes.slice(1).map((_, k) => html`<div key=${"g" + k} class=${"nbj-pgrip " + lay.dir} style=${g.gripArea(k)} role="separator" aria-orientation=${g.row ? "vertical" : "horizontal"} title="Drag to resize (double-click: equal sizes)" onPointerDown=${(e) => gripDrag(e, mainRef.current, lay, k, (sizes) => L((l) => ({ ...l, sizes })))} onDblClick=${() => L((l) => ({ ...l, sizes: l.sizes.map(() => 1) }))}></div>`)}
+        ${dnd && lay.panes.map((pn, i) => html`<div key=${"z" + i} class="nbj-dz" style=${g.area(i, 2)} onDragOver=${zoneOver(i)} onDragLeave=${(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setZone(null); }} onDrop=${zoneDrop(i)}>${zone && zone.pane === i && html`<i class=${"nbj-dzh " + zone.side}></i>`}</div>`)}</div>
+      <div class="nbj-pbody">${lay.panes.map((pn, i) => { const t = tabs.find((x) => x.id === pn.cur) || tabs.find((x) => pn.tabs.includes(x.id)); if (!t) return null;
+        return html`<div key=${"p" + i} class="nbj-tab sq-qpane" style=${g.area(i, 2)} onPointerDownCapture=${() => { if (lay.act !== i) L((l) => ({ ...l, act: i })); }} onFocusIn=${() => { if (lay.act !== i) L((l) => ({ ...l, act: i })); }}>
+          <${QueryPane} key=${t.id} t=${t} conns=${conns} post=${post} api=${api} res=${results[t.id]} busy=${!!running[t.id]} fx=${fx} hist=${hists.current[t.id] ||= {}} rootRef=${rootRef}/></div>`; })}</div>
+    </section>
+    ${tctx && html`<${CtxMenu} at=${tctx.at} items=${tabItems(tctx.id)} close=${() => setTctx(null)}/>`}</div>`;
 }
 
 export function SqlStudioPage({ api, post, arg }) {
