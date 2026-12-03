@@ -93,45 +93,98 @@ export function zoneSide(e, el, lay) {
 }
 
 // ---------- fast, exact scrolling of a long page whose parts render lazily (content-visibility). A browser smooth scroll aims at a fixed
-// offset; the cells it passes render on the way, change size, and it stops short or overshoots. glide() measures the target again every frame,
-// covers a long way in one quick jump plus a short glide, and holds the exact spot until the layout around it settles. Wheel, touch or a key stops it.
+// offset; the cells it passes render on the way, change size, and it stops short or overshoots. glide() locks the placement direction once
+// (so conditional placements like placeNear never flip to null mid-flight and yank backwards), disables overflow-anchor while gliding,
+// snaps close on long jumps so the target and its neighbours lay out at their real sizes before easing in, compensates for upstream layout
+// shifts, and holds the exact spot until the layout around it settles. Wheel, touch, scrollbar drag or a navigation key stops it immediately.
 const glides = new WeakMap();
 const reduced = () => { try { return matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.hasAttribute("data-lite"); } catch (e) { return false; } };
 export const stopGlide = (sc) => { const g = sc && glides.get(sc); if (g) g(); };
-// PLACE(r, v) -> where the top of EL should be, in px from the top of the scroller's view (r, v: their client rects); null = it may stay where it is
-// EL may be a function that returns the element (it can be re-rendered on the way, e.g. the highlighted match of a find)
+// PLACE(r, v, active, dir) -> desired px from the top of the scroller's view (r, v: their client rects).
+// When active is false (initial check), returning null means "already in view, do not scroll".
+// When active is true (mid-glide), always return a concrete px offset so the target never drops out mid-flight.
+// EL may be a function that returns the element (it can be re-rendered on the way, e.g. the highlighted match of a find).
 export function glide(sc, el, place, opts = {}) {
   if (!sc || !el) return;
   stopGlide(sc);
   const E = typeof el === "function" ? el : () => el;
+  const x0 = E();
+  if (!x0 || !x0.isConnected || !sc.isConnected) return;
+  const r0 = x0.getBoundingClientRect(), v0 = sc.getBoundingClientRect();
+  const p0 = place(r0, v0, false, 0);
+  if (p0 == null) { opts.done && opts.done(); return; }
+  const dir = Math.sign(r0.top - v0.top - p0) || 1;
   const want = () => {
     const x = E();
     if (!x || !x.isConnected || !sc.isConnected) return null;
-    const r = x.getBoundingClientRect(), v = sc.getBoundingClientRect(), p = place(r, v);
+    const r = x.getBoundingClientRect(), v = sc.getBoundingClientRect();
+    const p = place(r, v, true, dir);
     if (p == null) return sc.scrollTop;
-    return Math.max(0, Math.min(sc.scrollHeight - sc.clientHeight, Math.round(sc.scrollTop + r.top - v.top - p)));
+    const max = Math.max(0, sc.scrollHeight - sc.clientHeight);
+    return Math.max(0, Math.min(max, Math.round(sc.scrollTop + r.top - v.top - p)));
   };
   let to = want(); if (to == null) return;
-  let raf = 0, t0 = 0, from = sc.scrollTop, still = 0, hold = 0, lastTo = to, done = false;
-  const off = () => { if (done) return; done = true; cancelAnimationFrame(raf); glides.delete(sc); sc.removeEventListener("wheel", off); sc.removeEventListener("touchstart", off); sc.removeEventListener("pointerdown", onDown); removeEventListener("keydown", onKey, true); };
-  const onDown = (e) => { if (e.target === sc) off(); };                  // the scrollbar
-  const onKey = (e) => { if (/^(PageUp|PageDown|Home|End|ArrowUp|ArrowDown| )$/.test(e.key)) off(); };
-  glides.set(sc, off);
-  sc.addEventListener("wheel", off, { passive: true }); sc.addEventListener("touchstart", off, { passive: true }); sc.addEventListener("pointerdown", onDown); addEventListener("keydown", onKey, true);
+  const prevAnchor = sc.style.overflowAnchor;
+  sc.style.overflowAnchor = "none";
+  let raf = 0, t0 = 0, from = sc.scrollTop, lastG = to, still = 0, hold = 0, snaps = 0, done = false, jumped = false;
+  const off = (cancelled) => {
+    if (done) return;
+    done = true; cancelAnimationFrame(raf); glides.delete(sc);
+    sc.style.overflowAnchor = prevAnchor;
+    sc.removeEventListener("wheel", cancel); sc.removeEventListener("touchstart", cancel);
+    sc.removeEventListener("pointerdown", onDown); removeEventListener("keydown", onKey, true);
+    if (cancelled && opts.onCancel) opts.onCancel();
+  };
+  const cancel = () => off(true);
+  const onDown = (e) => { if (e.target === sc) off(true); };                  // the scrollbar
+  const onKey = (e) => { if (/^(PageUp|PageDown|Home|End|ArrowUp|ArrowDown| )$/.test(e.key)) off(true); };
+  glides.set(sc, () => off(false));
+  sc.addEventListener("wheel", cancel, { passive: true });
+  sc.addEventListener("touchstart", cancel, { passive: true });
+  sc.addEventListener("pointerdown", onDown);
+  addEventListener("keydown", onKey, true);
+
   const vh = sc.clientHeight || 600, far = Math.abs(to - from);
   const instant = opts.instant || reduced() || far < 2;
-  if (!instant && far > vh * 2) { from = to - Math.sign(to - from) * vh * 0.9; sc.scrollTop = from; }  // a long way: jump to just before it, glide the rest
-  const dur = instant ? 0 : Math.min(opts.max || 260, 110 + Math.sqrt(Math.abs(to - from)) * 4.5);
+  const snapNear = (target) => {
+    const gap = Math.min(vh * 0.45, 260);
+    const max = Math.max(0, sc.scrollHeight - sc.clientHeight);
+    const s = Math.max(0, Math.min(max, Math.round(target - Math.sign(target - sc.scrollTop) * gap)));
+    sc.scrollTop = s;
+    from = sc.scrollTop;
+    t0 = 0;
+  };
+  if (!instant && far > vh * 1.8) { snapNear(to); jumped = true; }
+  let dur = instant ? 0 : Math.min(opts.max || 240, 115 + Math.sqrt(Math.abs(to - from)) * 4);
+
   const step = (now) => {
     if (done) return;
+    const g = want(); if (g == null) return off(false);
+    if (jumped) {
+      // One frame after a long jump: target & nearby cells now have real heights. If estimated heights were far off, snap closer again.
+      if (Math.abs(g - sc.scrollTop) > vh * 2.2 && ++snaps < 8) {
+        snapNear(g); lastG = g;
+        raf = requestAnimationFrame(step); return;
+      }
+      jumped = false; from = sc.scrollTop; lastG = g; t0 = now;
+      dur = Math.min(opts.max || 220, 105 + Math.sqrt(Math.abs(g - from)) * 4);
+      if (Math.abs(g - from) < 2) dur = 0;
+    } else if (t0 && Math.abs(g - lastG) > 2) {
+      // Layout shifted while gliding (skipped cells rendered): shift `from` by the same delta so motion stays smooth and monotonic.
+      from = Math.max(0, from + (g - lastG));
+      lastG = g;
+    } else {
+      lastG = g;
+    }
     if (!t0) t0 = now;
-    const g = want(); if (g == null) return off();
     const t = dur ? Math.min(1, (now - t0) / dur) : 1, k = 1 - Math.pow(1 - t, 3);
-    sc.scrollTop = t < 1 ? from + (g - from) * k : g;
+    sc.scrollTop = Math.round(t < 1 ? from + (g - from) * k : g);
     if (t < 1) { raf = requestAnimationFrame(step); return; }
-    // landed: stay on the exact spot while the cells around it render (their real sizes move it), up to ~half a second
-    still = Math.abs(g - lastTo) < 1 && Math.abs(sc.scrollTop - g) < 1 ? still + 1 : 0; lastTo = g;
-    if (still >= 3 || ++hold > 30) { off(); opts.done && opts.done(); return; }
+    // Landed: hold briefly until nearby content-visibility cells settle at their final sizes.
+    const g2 = want();
+    const settled = g2 != null && Math.abs(g2 - g) < 1.5 && Math.abs(sc.scrollTop - g2) < 1.5;
+    still = settled ? still + 1 : 0;
+    if (still >= 3 || ++hold > 36) { off(false); opts.done && opts.done(); return; }
     raf = requestAnimationFrame(step);
   };
   raf = requestAnimationFrame(step);
