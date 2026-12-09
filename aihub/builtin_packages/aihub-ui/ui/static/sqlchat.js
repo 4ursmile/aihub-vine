@@ -7,11 +7,12 @@ import { html, useState, useEffect, useRef } from "./vendor/preact-htm.js";
 import { Ic } from "./icons.js";
 import { toast, confirmBox } from "./ui.js";
 import { Md } from "./blocks.js";
+import { LookMsg, newChatId, watch } from "./chatlook.js";
 import { useHl, colorize } from "./code.js";
 import { drag } from "./panes.js";
 
 const LS = { get(k, d) { try { const v = localStorage.getItem("sqc_" + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { if (v == null) localStorage.removeItem("sqc_" + k); else localStorage.setItem("sqc_" + k, JSON.stringify(v)); } catch (e) { /* private mode */ } } };
-const ROUNDS = 6;                                                            // Auto: at most this many run-and-read rounds per message
+const ROUNDS = 10;                                                           // Auto: at most this many run-and-read rounds per message
 const FENCE = /```([^\n`]*)\n([\s\S]*?)\n?```/g;
 const TOK = /([A-Za-z_]\w*)=(?:"([^"]*)"|'([^']*)'|(\S+))|(\S+)/g;
 const ago = (t) => { const d = (Date.now() / 1000 - (t || 0)); return d < 60 ? "just now" : d < 3600 ? Math.floor(d / 60) + " min ago" : d < 86400 ? Math.floor(d / 3600) + " h ago" : new Date(t * 1000).toLocaleDateString(); };
@@ -88,7 +89,7 @@ function Reply({ m, i, studio, state, act, busy }) {
 export function SqlChat({ conns, conn, tab, results, running, post, studio, dock, setDock, close }) {
   const [sess, setSess] = useState(null), [list, setList] = useState(null), [hist, setHist] = useState(false), [allHist, setAllHist] = useState(false);
   const [text, setText] = useState(() => LS.get("draft", "")), [busy, setBusy] = useState(""), [err, setErr] = useState("");
-  const [mode, setMode] = useState(() => LS.get("mode", "ask")), [withFocus, setWithFocus] = useState(true), [pending, setPending] = useState([]);
+  const [mode, setMode] = useState(() => LS.get("mode", "auto")), [withFocus, setWithFocus] = useState(true), [pending, setPending] = useState([]);
   const [others, setOthers] = useState([]), [pickDb, setPickDb] = useState(false);
   const [w, setW] = useState(() => LS.get("w", 380));                        // docked width (drag its left edge)
   const dragW = (e) => { const w0 = w; let v = w0; drag(e, "x", (dx) => setW((v = Math.max(300, Math.min(innerWidth * 0.6, w0 - dx)))), () => LS.set("w", Math.round(v))); };
@@ -139,14 +140,16 @@ export function SqlChat({ conns, conn, tab, results, running, post, studio, dock
       if (r.error) { setErr(r.error); break; }
     }
   };
-  const send = async (body) => {
+  const send = async (body0) => {
+    const body = { ...body0, id: body0.id || newChatId(), mode };
+    const unwatch = watch(post, "sql/chat", body.id, (s) => setSess((cur) => (!cur || cur.id === s.id) && s.messages.length >= ((cur && cur.messages.length) || 0) ? s : cur));
     stop.current = false; setErr(""); setPickDb(false); setBusy("Thinking…");
     try {
       const r = await call(body); use(r.session);
       if (r.error) { setErr(r.error); return; }
       if (mode === "auto") await loop(r.session);
     } catch (e) { setErr(e.message); }
-    finally { setBusy(""); }
+    finally { unwatch(); setBusy(""); }
   };
   const submit = () => {
     const t = text.trim(); if (busy || (!t && !pending.length)) return;
@@ -188,7 +191,7 @@ export function SqlChat({ conns, conn, tab, results, running, post, studio, dock
       onKeyDown=${(e) => { if (e.key === "Escape") { if (pickDb) { e.stopPropagation(); setPickDb(false); } else if (hist) { e.stopPropagation(); setHist(false); } } }}>
     ${dock && html`<div class="nbc-grip" role="separator" aria-orientation="vertical" title="Drag to resize" onPointerDown=${dragW}></div>`}
     <div class="nbc-head">${Ic("sparkles", 15)}<b class="sq-ell grow" title=${sess ? sess.title : ""}>${sess && sess.title ? sess.title : "Data Studio chat"}</b>
-      <span class="nbc-mode" role="group" aria-label="Mode"><button class=${mode === "ask" ? "on" : ""} title="Blocks wait for you: Apply / Run on each" onClick=${() => { setMode("ask"); LS.set("mode", "ask"); }}>Ask</button><button class=${mode === "auto" ? "on" : ""} title="Apply and run read-only queries at once, send the results back, until done" onClick=${() => { setMode("auto"); LS.set("mode", "auto"); }}>Auto</button></span>
+      <span class="nbc-mode" role="group" aria-label="Mode"><button class=${mode === "ask" ? "on" : ""} title="Blocks wait for you: Apply / Run on each" onClick=${() => { setMode("ask"); LS.set("mode", "ask"); }}>Ask</button><button class=${mode === "auto" ? "on" : ""} title="Agent: looks things up, opens and runs read-only query tabs, reads the results, until done" onClick=${() => { setMode("auto"); LS.set("mode", "auto"); }}>Agent</button></span>
       <button class=${"ibtn sm" + (hist ? " on" : "")} title="History: Data Studio chats" aria-label="History" onClick=${openHist}>${Ic("clock", 14)}</button>
       <button class="ibtn sm" title="New chat" aria-label="New chat" onClick=${fresh}>${Ic("plus", 14)}</button>
       <button class="ibtn sm" title=${dock ? "Float as a small window" : "Dock beside Data Studio"} aria-label="Dock" onClick=${() => setDock(!dock)}>${Ic(dock ? "shrink" : "sidebar", 14)}</button>
@@ -201,12 +204,13 @@ export function SqlChat({ conns, conn, tab, results, running, post, studio, dock
           : list.map((r) => html`<div key=${r.id} class=${"nbc-hrow" + (sess && sess.id === r.id ? " on" : "")} role="button" tabindex="0" onClick=${() => load(r.id)} onKeyDown=${(e) => e.key === "Enter" && load(r.id)}>
               <span class="grow sq-ell"><b class="sq-ell">${r.title || "Data Studio chat"}</b><small>${r.conn_name ? r.conn_name + " · " : ""}${ago(r.updated)} · ${r.n} message${r.n === 1 ? "" : "s"}</small></span>
               <button class="ibtn sm bad" title="Delete" aria-label="Delete chat" onClick=${(e) => { e.stopPropagation(); del(r); }}>${Ic("trash", 12)}</button></div>`)}</div>`
-      : !msgs.length ? html`<div class="nbc-empty">${Ic("sparkles", 22)}<b>Work on your data with AI</b><span class="mute small">It sees your database schema, open tabs, and latest query results or errors. Ask it to explore, write, or fix SQL; in <b>Auto</b> it runs read-only queries and reads the results.</span>
+      : !msgs.length ? html`<div class="nbc-empty">${Ic("sparkles", 22)}<b>Work on your data with AI</b><span class="mute small">It sees your database schema, open tabs, and latest query results or errors. It queries any saved database itself to explore and check values. In <b>Agent</b> mode it also opens and runs query tabs and reads the results until done.</span>
           <div class="nbc-sugg">${sugg.map((q) => html`<button class="btn sm" onClick=${() => setText(q)}>${q}</button>`)}</div></div>`
       : msgs.map((m, i) => m.role === "assistant" ? html`<${Reply} key=${i} m=${m} i=${i} studio=${api} state=${state} act=${act} busy=${!!busy}/>`
+        : m.role === "look" ? html`<${LookMsg} key=${i} m=${m}/>`
         : m.role === "result" ? html`<details key=${i} class="nbc-res"><summary>${Ic("table", 12)} Query result${/FAILED/.test(m.text) ? html` <span class="nbj-bad">· failed</span>` : ""}</summary><pre>${m.text}</pre></details>`
         : html`<div key=${i} class="nbc-msg me">${m.focus && html`<span class="nbc-fchip" title="The active tab when this was sent">${m.focus}</span>`}${m.text}</div>`)}
-      ${!hist && busy && html`<div class="nbc-busy"><i class="spin"></i><span class="grow">${busy}</span>${mode === "auto" && html`<button class="btn sm ghost" onClick=${() => { stop.current = true; setBusy("Stopping after this step…"); }}>Stop</button>`}</div>`}
+      ${!hist && busy && html`<div class="nbc-busy"><i class="spin"></i><span class="grow">${busy}</span><button class="btn sm ghost" onClick=${() => { stop.current = true; if (sess) post("sql/chat", { op: "stop", id: sess.id }).catch(() => {}); setBusy("Stopping after this step…"); }}>Stop</button></div>`}
       ${!hist && err && html`<div class="nbc-err">${Ic("alert", 13)}<span class="grow">${err}</span>${sess && html`<button class="btn sm" onClick=${retry}>Retry</button>`}</div>`}</div>
     <div class="nbc-foot">
       ${pickDb && otherConns.length > 0 && html`<div class="sqc-pop"><div class="sqc-ph"><b class="grow">Also include schemas</b><button class="ibtn sm" aria-label="Close" onClick=${() => setPickDb(false)}>${Ic("x", 11)}</button></div>

@@ -40,7 +40,7 @@ def tabs_ctx(n, active="t0", conn_id="c1"):
     return {"active_tab": active, "active_conn": {"id": conn_id, "name": "Shop", "driver": "sqlite", "scope": {}}, "tabs": tabs}
 
 
-class SqlChatTest(unittest.TestCase):
+class SqlChatBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.old_dir, self.old_ask = store.ui_dir, sqlstudio._ask_chat
@@ -69,6 +69,8 @@ class SqlChatTest(unittest.TestCase):
         sqlstudio._digests.clear()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+
+class SqlChatTest(SqlChatBase):
     def test_send_keeps_a_session_with_history_and_schemas(self):
         r = sqlstudio.chat_send(self.box, {"conn": self.c1["id"], "text": "top orders", "ctx": tabs_ctx(3, "t0", self.c1["id"]), "focus": "Query 1"})
         s = r["session"]
@@ -148,6 +150,48 @@ class StudioViewTest(unittest.TestCase):
         ctx["tabs"][0]["result"] = {"ok": False, "error": "no such column: foo"}
         v = sqlstudio._studio_view(ctx)
         self.assertIn("# error:\nno such column: foo", v)
+
+
+class AgenticTurnTest(SqlChatBase):
+    """The chat looks things up itself in the same turn: ```query / ```schema blocks run on the server, results go back to the model."""
+
+    def test_lookups_run_and_feed_back_until_the_answer(self):
+        replies = iter(['Checking.\n```query conn="Shop" limit=5\nSELECT id FROM orders\n```',
+                        'Top order is 1.\n```sql tab=new name="Top" run\nSELECT id FROM orders LIMIT 1\n```', "Again: order 1."])
+        sqlstudio._ask_chat = lambda box, system, prompt, model="", tokens=8000: (self.prompts.append(prompt) or next(replies), "m", "api")
+        ran = []
+        with mock.patch.object(sqlstudio, "ai_query", side_effect=lambda box, cid, sql, limit=30: ran.append((cid, sql, limit)) or
+                               {"ok": True, "rows": [[1]], "text": "id\n1\n(1 row)"}):
+            s = sqlstudio.chat_send(self.box, {"id": "abcdef0123456789abcd", "text": "which order is biggest?", "ctx": {}})["session"]
+        self.assertEqual(s["id"], "abcdef0123456789abcd")                     # the page chose the id: it watched this session from the start
+        self.assertEqual(ran, [(self.c1["id"], "SELECT id FROM orders", 5)])
+        self.assertEqual([m["role"] for m in s["messages"]], ["user", "look", "assistant"])
+        self.assertEqual(s["messages"][1]["steps"][0]["title"], "Queried Shop: 1 row")
+        self.assertIn("Lookup results", self.prompts[1])                         # the second call saw the rows
+        self.assertIn("id\n1", self.prompts[1])
+        self.assertIn("- Shop (sqlite)", self.prompts[0])                           # every connection is listed, none was selected
+        self.assertIn("- Events (mongodb)", self.prompts[0])
+        self.assertNotIn("no connection selected", self.prompts[0])
+        on_disk = sqlstudio._chat_load(s["id"])
+        self.assertEqual(len(on_disk["messages"]), 3)
+        r = sqlstudio.chat_retry(self.box, {"id": s["id"], "ctx": {}})          # retry drops the look rounds with the answer
+        self.assertEqual(r["session"]["messages"][0]["role"], "user")
+
+    def test_lookups_stop_after_the_round_limit(self):
+        sqlstudio._ask_chat = lambda box, system, prompt, model="", tokens=8000: (self.prompts.append(prompt) or '```schema conn="Shop"\n```', "m", "api")
+        s = sqlstudio.chat_send(self.box, {"text": "loop forever", "ctx": {}})["session"]
+        from aihubui import chatlook
+        self.assertEqual(len(self.prompts), chatlook.ROUNDS + 1)
+        self.assertIn("answer now", self.prompts[-1])
+        self.assertEqual(s["messages"][-1]["role"], "assistant")
+
+    def test_lookup_errors_reach_the_model(self):
+        replies = iter(['```query conn="Nope"\nSELECT 1\n```', "Sorry, that connection does not exist."])
+        sqlstudio._ask_chat = lambda box, system, prompt, model="", tokens=8000: (self.prompts.append(prompt) or next(replies), "m", "api")
+        s = sqlstudio.chat_send(self.box, {"text": "x", "ctx": {}})["session"]
+        st = s["messages"][1]["steps"][0]
+        self.assertFalse(st["ok"])
+        self.assertIn("FAILED", self.prompts[1])
 
 
 if __name__ == "__main__":

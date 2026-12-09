@@ -1,5 +1,6 @@
 // Markdown answer with rich blocks rendered in place: shell sessions, code, tables, charts (```chart) and forms (```form).
-import { html, render, useState, useEffect, useRef, useMemo } from "./vendor/preact-htm.js";
+import { html, render, useState, useEffect, useRef, useMemo, useErrorBoundary } from "./vendor/preact-htm.js";
+import { looseJson, normAsk, normForm } from "./askspec.js";
 import { marked } from "./vendor/marked.js";
 import DOMPurify from "./vendor/purify.js";
 import { Ic } from "./icons.js";
@@ -178,10 +179,14 @@ export function Md({ text, live, onRender, onSend }) {
         rich = true; const d = el("div", "bk rich runbk"); pre.replaceWith(d); mounted.push(d); render(html`<${WorkRunCard} spec=${spec} onSend=${onSend} locked=${live}/>`, d); return;
       }
       if (lang === "chart" || lang === "form" || lang === "ask") {
-        let spec; try { spec = JSON.parse(code.textContent); } catch (e) { return; }
+        const asks = lang !== "chart", spec = asks ? looseJson(code.textContent) : (() => { try { return JSON.parse(code.textContent); } catch (e) { return null; } })();
+        if (!spec || typeof spec !== "object") {                            // unreadable question form: say so and let the user answer in the box
+          if (!asks || live) return;
+          rich = true; const d = el("div", "bk rich"); pre.replaceWith(d); mounted.push(d); render(html`<${BadCard} what=${lang === "ask" ? "question" : "form"} raw=${code.textContent}/>`, d); return;
+        }
         rich = true; const d = el("div", "bk rich"), m = el("div"); d.append(m); pre.replaceWith(d); mounted.push(m);
-        if (lang === "chart" && !live) richBar(d, spec.title || "Chart", true);
-        render(lang === "chart" ? html`<${Chart} spec=${spec}/>` : lang === "ask" ? html`<${AskCard} spec=${spec} onSend=${onSend} locked=${live || !onSend}/>` : html`<${FormBlock} spec=${spec} onSend=${onSend} disabled=${live}/>`, m); return;
+        if (lang === "chart" && !live) richBar(d, typeof spec.title === "string" && spec.title || "Chart", true);
+        render(html`<${Safe} what=${lang} raw=${code.textContent}>${lang === "chart" ? html`<${Chart} spec=${spec}/>` : lang === "ask" ? html`<${AskCard} spec=${spec} onSend=${onSend} locked=${live || !onSend}/>` : html`<${FormBlock} spec=${spec} onSend=${onSend} disabled=${live}/>`}<//>`, m); return;
       }
       if (lang === "svg") rich = true;
       if (lang === "svg" && !live) {                                      // a graphic is shown in the answer itself, no side canvas
@@ -265,18 +270,21 @@ export function Chart({ spec }) {
 
 // ---------- form: the answer asks, the submit sends the values back as the next message
 // The fields scroll inside the card (.fb-body); the footer with the Send button is outside that scroll area, so it is always visible.
-export function FormBlock({ spec, onSend, disabled }) {
-  const fields = (spec.fields || []).slice(0, 20).filter((f) => f && /^[\w.-]{1,40}$/.test(f.name || ""));
-  const [v, setV] = useState(() => Object.fromEntries(fields.map((f) => [f.name, f.default ?? (f.type === "checkbox" ? false : "")]))), [done, setDone] = useState(false), [open, setOpen] = useState(true);
+export function FormBlock({ spec: rawSpec, onSend, disabled }) {
+  const spec = useMemo(() => normForm(rawSpec), [rawSpec]), fields = spec.fields;
+  const [got, setV] = useState({}), [done, setDone] = useState(false), [open, setOpen] = useState(true), sentRef = useRef(false);
+  const v = Object.fromEntries(fields.map((f) => [f.name, f.name in got ? got[f.name] : f.default]));     // fields added while the answer streams get their default
   const missing = fields.filter((f) => f.required && f.type !== "checkbox" && String(v[f.name] ?? "").trim() === "");
-  const ok = missing.length === 0;
-  const submit = (e) => { e.preventDefault(); if (!ok || done || disabled || !onSend) return; if (onSend("Form " + (spec.title ? "“" + spec.title + "” " : "") + "response:\n```json\n" + JSON.stringify(v, null, 2) + "\n```") !== false) { setDone(true); setOpen(false); } };
+  const ok = missing.length === 0 && fields.length > 0;
+  const submit = (e) => { e.preventDefault(); if (!ok || done || disabled || !onSend || sentRef.current) return; sentRef.current = true;
+    const out = Object.fromEntries(fields.map((f) => [f.name, f.type === "number" && String(v[f.name]).trim() !== "" && isFinite(+v[f.name]) ? +v[f.name] : v[f.name]]));
+    if (onSend("Form " + (spec.title ? "“" + spec.title + "” " : "") + "response:\n```json\n" + JSON.stringify(out, null, 2) + "\n```") !== false) { setDone(true); setOpen(false); } else sentRef.current = false; };
   return html`<form class=${"fb" + (done ? " done" : "") + (!done && !disabled ? " live" : "") + (open ? "" : " shut")} onSubmit=${submit}>
     <button type="button" class="bk-head fb-toggle" aria-expanded=${open} disabled=${!done} onClick=${() => setOpen((o) => !o)}><span class="bk-title">${Ic("form", 14)}<span>${spec.title || "Form"}</span></span>
       <span class="fb-end">${done ? html`<span class="tag good">${Ic("check", 12)} sent</span>` : !disabled && html`<span class="ask-wait">Waiting for you</span>`}${done && html`<span class="chev">${Ic("down", 14)}</span>`}</span></button>
     ${open && html`<div class="fb-body">${spec.description && html`<p class="mute small fb-d">${spec.description}</p>`}
-    <div class="fb-grid">${fields.map((f) => { const set = (x) => setV((c) => ({ ...c, [f.name]: x })); const dis = done || disabled;
-      return html`<label class=${"fb-f" + (f.type === "textarea" ? " wide" : "")}><span>${f.label || f.name}${f.required ? " *" : ""}</span>
+    <div class="fb-grid">${!fields.length && html`<p class="mute small">This form has no fields. Answer in the message box instead.</p>`}${fields.map((f) => { const set = (x) => setV((c) => ({ ...c, [f.name]: x })); const dis = done || disabled;
+      return html`<label key=${f.name} class=${"fb-f" + (f.type === "textarea" ? " wide" : "")}><span>${f.label || f.name}${f.required ? " *" : ""}</span>
         ${f.type === "textarea" ? html`<textarea rows="3" value=${v[f.name]} disabled=${dis} onInput=${(e) => set(e.target.value)}></textarea>`
         : f.type === "select" ? html`<select value=${v[f.name]} disabled=${dis} onChange=${(e) => set(e.target.value)}><option value="">Choose…</option>${(f.options || []).map((o) => html`<option value=${String(o)}>${String(o)}</option>`)}</select>`
         : f.type === "checkbox" ? html`<input type="checkbox" checked=${!!v[f.name]} disabled=${dis} onChange=${(e) => set(e.target.checked)}/>`
@@ -285,18 +293,33 @@ export function FormBlock({ spec, onSend, disabled }) {
       <button class="btn pri" type="submit" disabled=${!ok || done || disabled}>${done ? "Sent" : spec.submit || "Send"}</button></div>`}</form>`;
 }
 
+// A rich card that failed to draw shows this instead of breaking the rest of the answer.
+function BadCard({ what, raw }) {
+  return html`<div class="ask"><div class="bk-head"><span class="bk-title">${Ic("alert", 14)}<span>This ${what} form could not be shown</span></span></div>
+    <p class="mute small" style="margin:6px 0">Answer in the message box instead${raw ? ", or ask Claude to send the form again" : ""}.</p>
+    ${raw && html`<details class="small"><summary class="mute">What Claude wrote</summary><pre style="max-height:200px;overflow:auto;white-space:pre-wrap">${String(raw).slice(0, 4000)}</pre></details>`}</div>`;
+}
+function Safe({ what, raw, children }) {
+  const [err] = useErrorBoundary((e) => console.warn("aihub: " + what + " block failed", e));
+  if (err) return what === "chart" ? html`<p class="mute small">${Ic("alert", 12)} The chart could not be drawn.</p>` : html`<${BadCard} what=${what === "ask" ? "question" : "form"} raw=${raw}/>`;
+  return children;
+}
+
 // ---------- questions: the same card for Claude's AskUserQuestion tool and for a ```ask block. Submit sends the answers as the next message.
 // Several questions = tabs (one at a time, saves space). While unanswered the card is highlighted; once sent it settles to a normal collapsed card with the answers.
 export const answersText = (qs, pick) => "My answers:\n" + qs.map((q, i) => "- " + (q.question || q.header || "Question " + (i + 1)) + " -> " + (pick[i] && pick[i].length ? pick[i].join("; ") : "(no answer)")).join("\n");
 export function AskCard({ spec, onSend, locked }) {
-  const qs = (spec.questions || []).slice(0, 6).filter((q) => q && q.question), [pick, setPick] = useState(() => qs.map(() => [])), [other, setOther] = useState(() => qs.map(() => "")), [sent, setSent] = useState(false), [step, setStep] = useState(0), [open, setOpen] = useState(true);
-  if (!qs.length) return null;
-  const choose = (qi, label) => setPick((p) => p.map((a, i) => i !== qi ? a : qs[qi].multiSelect ? (a.includes(label) ? a.filter((x) => x !== label) : [...a, label]) : [label]));
+  const qs = useMemo(() => normAsk(spec).questions, [spec]);
+  const [pickS, setPick] = useState([]), [otherS, setOther] = useState([]), [sent, setSent] = useState(false), [step, setStep] = useState(0), [open, setOpen] = useState(true), sentRef = useRef(false);
+  if (!qs.length) return html`<${BadCard} what="question"/>`;
+  const pick = qs.map((q, i) => (pickS[i] || []).filter((l) => q.options.some((o) => o.label === l))), other = qs.map((_, i) => otherS[i] || "");   // questions may grow while the answer streams
+  const choose = (qi, label) => setPick(() => pick.map((a, i) => i !== qi ? a : qs[qi].multiSelect ? (a.includes(label) ? a.filter((x) => x !== label) : [...a, label]) : a[0] === label ? [] : [label]));
+  const setOtherAt = (qi, val) => setOther(() => other.map((x, i) => (i === qi ? val.slice(0, 2000) : x)));
   const final = qs.map((q, i) => [...pick[i], ...(other[i].trim() ? [other[i].trim()] : [])]);
   const ready = final.every((a) => a.length), dis = sent || locked || !onSend, multi = qs.length > 1, cur = Math.min(step, qs.length - 1), q = qs[cur];
   const firstOpen = final.findIndex((a) => !a.length), waiting = !sent && !locked && !!onSend;
   const advance = (i) => { if (!qs[i].multiSelect && i < qs.length - 1) setTimeout(() => setStep((s) => (s === i ? i + 1 : s)), 220); };
-  const go = () => { if (!ready || dis) return; if (onSend(answersText(qs, final)) !== false) { setSent(true); setOpen(false); } };
+  const go = () => { if (!ready || dis || sentRef.current) return; sentRef.current = true; if (onSend(answersText(qs, final)) !== false) { setSent(true); setOpen(false); } else sentRef.current = false; };
   const keyTabs = (e) => { if (e.key === "ArrowRight") setStep(Math.min(cur + 1, qs.length - 1)); else if (e.key === "ArrowLeft") setStep(Math.max(cur - 1, 0)); };
   return html`<div class=${"ask" + (sent ? " sent" : "") + (waiting ? " live" : "") + (open ? "" : " shut")}>
     <button type="button" class="bk-head ask-top" aria-expanded=${open} onClick=${() => setOpen((o) => !o)}><span class="bk-title">${Ic("chat", 14)}<span>${multi ? qs.length + " questions" : "A question"}</span></span>
@@ -307,10 +330,10 @@ export function AskCard({ spec, onSend, locked }) {
         <span class="atn">${final[i].length ? Ic("check", 11) : i + 1}</span><span class="atl">${String(x.header || "Question " + (i + 1)).slice(0, 22)}</span></button>`)}</div>`}
       <section class="aq" key=${cur} role="tabpanel">
         <div class="aq-h">${multi && q.header ? null : q.header && html`<span class="chip2">${String(q.header).slice(0, 24)}</span>`}<b>${q.question}</b>${q.multiSelect && html`<span class="mute small">pick any</span>`}</div>
-        <div class="aopts">${(q.options || []).slice(0, 8).map((o) => { const label = String(o.label || o), on = pick[cur].includes(label);
-          return html`<button type="button" class=${"aopt" + (on ? " on" : "")} disabled=${dis} aria-pressed=${on} onClick=${() => { choose(cur, label); advance(cur); }}>
+        <div class="aopts">${q.options.map((o) => { const label = o.label, on = pick[cur].includes(label);
+          return html`<button key=${label} type="button" class=${"aopt" + (on ? " on" : "")} disabled=${dis} aria-pressed=${on} onClick=${() => { choose(cur, label); advance(cur); }}>
             <span class=${"abox" + (q.multiSelect ? " sq" : "")}>${on && Ic("check", 12)}</span><span><b>${label}</b>${o.description && html`<span class="mute small adesc">${o.description}</span>`}</span></button>`; })}
-          <label class="aother"><span class="mute small">Something else</span><input type="text" placeholder="Type your own answer" disabled=${dis} value=${other[cur]} onInput=${(e) => setOther((o) => o.map((x, i) => i === cur ? e.target.value : x))}/></label></div></section>
+          <label class="aother"><span class="mute small">Something else</span><input type="text" placeholder="Type your own answer" disabled=${dis} value=${other[cur]} onInput=${(e) => setOtherAt(cur, e.target.value)} onKeyDown=${(e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); if (cur < qs.length - 1) setStep(cur + 1); else go(); } }}/></label></div></section>
       <div class="fb-foot"><span class="mute small grow">${final.filter((a) => a.length).length} of ${qs.length} answered${multi && !ready && firstOpen >= 0 && firstOpen !== cur ? " · next: " + String(qs[firstOpen].header || "Question " + (firstOpen + 1)).slice(0, 20) : ""}</span>
         ${multi && cur > 0 && html`<button type="button" class="btn" onClick=${() => setStep(cur - 1)}>${Ic("left", 13)} Back</button>`}
         ${multi && cur < qs.length - 1 && html`<button type="button" class="btn" onClick=${() => setStep(cur + 1)}>Next ${Ic("right", 13)}</button>`}

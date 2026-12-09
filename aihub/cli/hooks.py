@@ -25,9 +25,23 @@ def _quote(x):
     return shlex.quote(x)
 
 
+def _blocked():
+    """True when hooks must not be written: the test suite sets AIHUB_NO_HOOKS_HOME to the real home, so a test that did not move HOME
+    to a temp folder never adds our hook to the user's own ~/.claude/settings.json (tests that move HOME still exercise the install)."""
+    real = os.environ.get("AIHUB_NO_HOOKS_HOME")
+    if not real:
+        return False
+    try:
+        return os.path.realpath(os.path.expanduser("~")) == os.path.realpath(real)
+    except OSError:
+        return True
+
+
 def ensure(only=None, remove=False):
     """Install (or remove) usage hooks for detected tools. Returns [(label, status)]."""
     out = []
+    if _blocked() and not remove:
+        return out
     for t in integrations.detected():
         if only and t.name not in only:
             continue
@@ -46,6 +60,8 @@ def ensure(only=None, remove=False):
 def verify():
     """Cheap self-heal, run after commands: re-add a missing or outdated usage hook. Never raises, never prompts."""
     try:
+        if _blocked():
+            return
         cmd = hook_cmd()
         for t in integrations.detected():
             if t.name == "claude" and not t.has_hook(cmd):

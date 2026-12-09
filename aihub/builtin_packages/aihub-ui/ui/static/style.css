@@ -1520,6 +1520,8 @@ button.dl.gap:hover{color:var(--ink);background:var(--hover)}
 .nbc-code{margin:0;padding:8px 10px;max-height:240px;overflow:auto;font:var(--fs-sm)/1.5 var(--mono);white-space:pre;background:var(--surface);tab-size:4}
 .nbc-actb{display:flex;align-items:center;gap:6px;padding:6px 8px;border-top:1px solid var(--line);flex-wrap:wrap}
 .nbc-res{font-size:var(--fs-sm);color:var(--mute);border-left:2px solid var(--line2);padding-left:8px}.nbc-res summary{cursor:pointer;display:flex;align-items:center;gap:5px}
+.nbc-look{display:flex;flex-direction:column;gap:4px}.nbc-looksay{font-size:var(--fs-sm);color:var(--ink2)}.nbc-res.bad{border-left-color:var(--bad)}
+.nbc-res pre.nbc-lookcode{color:var(--ink);background:var(--soft);padding:4px 6px;border-radius:4px}
 .nbc-res pre{margin:4px 0 0;max-height:200px;overflow:auto;font:var(--fs-xs)/1.45 var(--mono);white-space:pre-wrap;color:var(--ink2)}
 .nbc-busy,.nbc-err,.nbc-pend{display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);color:var(--mute)}
 .nbc-err{color:var(--bad);background:color-mix(in srgb,var(--bad) 7%,transparent);padding:6px 8px;border-radius:var(--r-md)}.nbc-pend{padding:2px 2px 4px}

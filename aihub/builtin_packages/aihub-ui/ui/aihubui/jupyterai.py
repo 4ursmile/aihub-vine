@@ -296,7 +296,25 @@ Other fenced blocks (with no cell=) are only shown, never applied.
 
 When you run cells, their results come back to you in the next message as "Notebook result": read them, fix what failed (at most a few
 tries), and stop once the request is done; then say what you did in one or two sentences. Do not re-run cells that already worked.
-Never invent data, credentials or file paths. Prefer small steps: one cell per idea, outputs that show what was computed."""
+Never invent data, credentials or file paths. Prefer small steps: one cell per idea, outputs that show what was computed.
+
+Data: the user's saved database connections (Data Studio) are listed below. To bring data into the notebook write a SQL cell: the rows land
+in a pandas DataFrame named by var=, for later cells to use (never write connection strings or credentials in Python):
+```sql cell=new conn="<connection>" var=df run
+SELECT ...
+```
+Look things up yourself before you write cells. These blocks run at once on the server and their results come straight back to you in
+this same turn (nothing is added to the notebook):
+```query conn="<connection>" limit=30      read-only SQL on a saved connection (check tables, columns and real values)
+SELECT ...
+```
+```schema conn="<connection>" table="<table>"     a table's columns (no table: the connection's tables)
+```
+{PEEK}A reply with lookup blocks is an intermediate step: put only lookups in it. When you know enough, answer with the cell blocks."""
+PEEK_ON = """```peek                                     Python run in the live kernel (no cell): inspect variables, e.g. df.dtypes, df.head(), len(x).
+df.head()                                    Only look, never change state: no assignments, files, installs or long computations.
+```
+"""
 CHAT_MAX = 400                                       # sessions kept (oldest dropped)
 _chat_lock = threading.Lock()
 _CID = re.compile(r"^[a-f0-9]{12,32}$")
@@ -367,6 +385,10 @@ def chat_op(op, b):
         d["title"] = str(b.get("title") or "").strip()[:120] or d.get("title", "")
         _chat_save(d)
         return {"session": d}
+    if op == "stop":                                                       # the page's Stop: the turn ends after the lookup it is on
+        from . import chatlook
+        chatlook.stop(cid)
+        return {"ok": True}
     if op == "mark":
         d = _chat_load(cid)
         try:
@@ -431,9 +453,10 @@ def _nb_view(ctx, budget=16000):
 
 def _transcript(msgs, budget=20000):
     out, size = [], 0
+    from . import chatlook
     for m in reversed(msgs):
         who = {"user": "User", "assistant": "Assistant", "result": "Notebook result"}.get(m.get("role"), "Note")
-        t = "%s: %s" % (who, str(m.get("text") or "")[:8000])
+        t = chatlook.obs_text(m) if m.get("role") == "look" else "%s: %s" % (who, str(m.get("text") or "")[:8000])
         if size + len(t) > budget and out:
             break
         out.append(t)
@@ -441,17 +464,22 @@ def _transcript(msgs, budget=20000):
     return "\n\n".join(reversed(out))
 
 
-def chat_send(box, b, ns=""):
-    """Add the user's message (or the results of the cells the assistant ran) and the assistant's reply. -> {session}."""
+def chat_send(box, b, ns="", peek=None):
+    """Add the user's message (or the results of the cells the assistant ran) and the assistant's reply, after the lookups the model asks
+    for (chatlook: query / schema on the saved connections; PEEK(code) -> (text, ok) in the live kernel, Agent mode only). -> {session}."""
     text, kind = str(b.get("text") or "").strip(), "result" if b.get("kind") == "result" else "user"
     results = str(b.get("results") or "").strip()
     if not text and not results:
         raise ValueError("write a message")
     cid, now = str(b.get("id") or ""), time.time()
-    if cid:
-        d = _chat_load(cid)
-    else:
-        d = {"id": hashlib.sha1(("%s|%s|%s|%s" % (b.get("server"), b.get("path"), now, os.urandom(8).hex())).encode()).hexdigest()[:20],
+    try:
+        d = _chat_load(cid) if cid else None
+    except ValueError:                                                     # a new chat whose id the page chose (it watches it from the start)
+        if not _CID.match(cid):
+            raise
+        d = None
+    if d is None:
+        d = {"id": cid or hashlib.sha1(("%s|%s|%s|%s" % (b.get("server"), b.get("path"), now, os.urandom(8).hex())).encode()).hexdigest()[:20],
              "server": str(b.get("server") or ""), "path": str(b.get("path") or ""), "title": "", "created": now, "messages": []}
     if results:                                                            # what the user ran from the last reply's blocks
         d["messages"].append({"role": "result", "text": results[:12000], "at": now})
@@ -465,28 +493,51 @@ def chat_send(box, b, ns=""):
         d["title"] = re.sub(r"\s+", " ", first).strip()[:70] or "Notebook chat"
     ctx = b.get("ctx") if isinstance(b.get("ctx"), dict) else {}
     k = ctx.get("kernel") if isinstance(ctx.get("kernel"), dict) else {}
-    prompt = "# Notebook %s (kernel: %s, %s; language %s)\n\n# Cells\n%s\n\n%s# Conversation\n%s\n\nReply as the Assistant to the last message." % (
-        d.get("path") or "", k.get("name") or "?", k.get("state") or "?", ctx.get("lang") or "python", _nb_view(ctx),
-        ("# Live variables\n" + ns[:1500] + "\n\n") if ns else "", _transcript(d["messages"]))
+    d["updated"] = now
+    _chat_save(d)                                                          # the page shows the message at once (it polls while the turn runs)
+    lang = str(ctx.get("lang") or "python")
+    can_peek = bool(peek) and b.get("mode") == "auto" and lang.lower().startswith("python")
+    system = NBCHAT.replace("{PEEK}", PEEK_ON if can_peek else "")
     try:
-        reply, used, _ = _ask(box, NBCHAT, prompt, "chat", 8000)
+        conns = "\n".join("- %s (%s%s)" % (c["name"], c["driver"], ", read-only" if c.get("readonly") else "") for c in sqlstudio._all()[:60])
+    except Exception:
+        conns = ""
+    view = _nb_view(ctx)
+    handlers = sqlstudio.look_handlers(box)
+    if can_peek:
+        def _peek(attrs, body):
+            out, ok = peek(body)
+            return ("Looked at the kernel: %s" % (body.strip().split("\n")[0][:60] or "(empty)")), out, ok
+        handlers["peek"] = _peek
+
+    def build(forced):
+        return "# Notebook %s (kernel: %s, %s; language %s)\n\n# Data connections\n%s\n\n# Cells\n%s\n\n%s# Conversation\n%s\n\n%s" % (
+            d.get("path") or "", k.get("name") or "?", k.get("state") or "?", lang, conns or "(none saved)", view,
+            ("# Live variables\n" + ns[:1500] + "\n\n") if ns else "", _transcript(d["messages"]),
+            "You have looked enough: answer now, without lookup blocks." if forced else "Reply as the Assistant to the last message.")
+
+    def ask(prompt):
+        reply, used, _ = _ask(box, system, prompt, "chat", 8000)
+        return reply, used
+    try:
+        from . import chatlook
+        chatlook.turn(d, ask, build, handlers, lambda: _chat_save(d))
     except RuntimeError as e:
         d["updated"] = time.time()
         _chat_save(d)                                                       # keep the question: Retry asks again
         return {"session": d, "error": str(e)[:600]}
-    d["messages"].append({"role": "assistant", "text": reply.strip() or "(no answer)", "at": time.time(), "model": used})
     d["updated"] = time.time()
     _chat_save(d)
     return {"session": d}
 
 
-def chat_retry(box, b, ns=""):
+def chat_retry(box, b, ns="", peek=None):
     """Ask again for the last message (after a failed call, or for another answer): drops a trailing assistant reply."""
     d = _chat_load(str(b.get("id") or ""))
-    while d["messages"] and d["messages"][-1].get("role") == "assistant":
+    while d["messages"] and d["messages"][-1].get("role") in ("assistant", "look"):
         d["messages"].pop()
     if not d["messages"]:
         raise ValueError("nothing to retry")
     last = d["messages"].pop()
     _chat_save(d)
-    return chat_send(box, dict(b, id=d["id"], text=last.get("text", ""), kind=last.get("role"), focus=last.get("focus", ""), results=""), ns)
+    return chat_send(box, dict(b, id=d["id"], text=last.get("text", ""), kind=last.get("role"), focus=last.get("focus", ""), results=""), ns, peek)

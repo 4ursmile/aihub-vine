@@ -260,7 +260,8 @@ class MentionTest(unittest.TestCase):
         claude = sqlstudio.chat_brief(self.box, t, "claude")
         self.assertIn("orders", claude)
         self.assertIn("daily_metrics", claude)
-        self.assertIn("sqlcli.py", claude)
+        self.assertIn("mcp__aihub-data__query", claude)             # Claude queries through the aihub-data MCP tools
+        self.assertIn("sqlcli.py", claude)                          # dashboards still save with the CLI
         self.assertIn("```echarts", claude)
         self.assertIn("-- conn: Sample data (SQLite)", claude)
         self.assertIn('"action":"query"', sqlstudio.chat_brief(self.box, t, "harness"))

@@ -151,12 +151,89 @@ def _fresh(hit, ttl, key):
     return age < ttl or (hit[2] is not None and age < STAMP_TTL and hit[2] == _stamp(key))
 
 
-def run(args, stdin=None, timeout=600):
+# `aihub --json list` is a projection of state.json + config.json + credentials.json (cmd_list / installed_view / _context in
+# aihub/cli/main.py). Every page load asks for it (boot, brand, slash) and a CLI process costs 1-3 s of CPU (4-5 s on a person's first
+# run, while their bytecode cache fills): with ten people signing in at once the first page took 30-50 s. So the UI reads those files
+# itself (~1 ms) and still runs the real CLI behind, at most every REAL_EVERY s, for what a CLI start does on the side (hook check,
+# policy and update checks) and to notice a broken CLI: after a failed real run, callers wait for the CLI again (its error is shown).
+INSTALLED_KEYS = ("version", "type", "components", "path", "bot_home", "venv", "rev", "repo", "source", "installed", "tools", "shims")
+CLI_SECRET = re.compile(r"token|secret|passw|credential|api_?key", re.I)   # the CLI's own masked() rule
+REAL_EVERY = 300.0
+REAL_DELAY = 2.0                                       # the background run waits this long: the page it was asked for loads first
+_real = {"ok": None, "at": 0.0, "busy": False, "version": None}
+
+
+def _masked(v):
+    if isinstance(v, dict):
+        return {k: ("set" if x else "") if CLI_SECRET.search(str(k)) and not isinstance(x, (dict, list, bool)) else _masked(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_masked(x) for x in v]
+    return v
+
+
+def list_local():
+    """The document `aihub --json list` would print, read from its files; None when one of them is unreadable (the CLI decides then)."""
+    def load(name):
+        try:
+            with open(os.path.join(HOME(), name), encoding="utf-8") as f:
+                d = json.load(f)
+        except FileNotFoundError:
+            return {}
+        if not isinstance(d, dict):
+            raise ValueError(name)
+        return d
+    try:
+        st, cfg, cred = load("state.json"), load("config.json"), load("credentials.json")
+        pk = st.get("packages", {})
+        if not isinstance(pk, dict) or not all(isinstance(r, dict) for r in pk.values()):
+            return None
+    except (OSError, ValueError):
+        return None
+    data = [_masked(dict({k: r[k] for k in INSTALLED_KEYS if k in r}, name=n, enabled=r.get("enabled", True))) for n, r in sorted(pk.items())]
+    ctx = {"hub": cfg["hub"] if "hub" in cfg else os.environ.get("AIHUB_URL", "http://localhost:8000"),
+           "hub_configured": bool(os.environ.get("AIHUB_URL") or cfg.get("hub")), "signed_in": bool(cred.get("token")),
+           "username": cred.get("username") or None, "cli_version": _real["version"], "home": HOME(), "client_id": cfg.get("client_id")}
+    return {"schema": 1, "ok": True, "command": "list", "exit": 0, "error": None, "hint": None, "data": data, "output": None, "messages": [],
+            "changes": {}, "context": ctx}
+
+
+def _real_seen(doc=None, err=None):
+    with _cl:
+        _real.update(ok=err is None, at=time.time())
+        if doc:
+            _real["version"] = (doc.get("context") or {}).get("cli_version") or _real["version"]
+
+
+def _real_behind():
+    """Start the real `aihub --json list` in a thread when the last one is older than REAL_EVERY (one at a time)."""
+    with _cl:
+        if _real["busy"] or time.time() - _real["at"] < REAL_EVERY:
+            return
+        _real.update(busy=True, at=time.time())          # one check per REAL_EVERY even when the run below is answered from the cache
+
+    def go():
+        try:
+            time.sleep(REAL_DELAY)
+            run(["list"], _local=False)
+        except Exception:
+            pass
+        finally:
+            with _cl:
+                _real["busy"] = False
+    threading.Thread(target=go, daemon=True, name="cli-list").start()
+
+
+def run(args, stdin=None, timeout=600, _local=True):
     """-> the JSON document of `aihub --json ARGS`. Raises CliError (message = the CLI's own error) when ok is false.
-    `list` (5 s, up to 60 s while its files are unchanged) and `run list` (2 s) are cached and single flight; commands that change
-    state drop the cache when they end."""
+    `list` is read from its files while the CLI works (see list_local); `run list` (2 s) is cached and single flight; commands that
+    change state drop the cache when they end."""
     key = tuple(args)
     ttl = TTL.get(key)
+    if _local and key == ("list",) and stdin is None and _real["ok"] is not False:
+        doc = list_local()
+        if doc is not None:
+            _real_behind()
+            return doc
     if not ttl or stdin is not None:
         try:
             return _run(args, stdin, timeout)
@@ -175,7 +252,14 @@ def run(args, stdin=None, timeout=600):
         if _fresh(hit, ttl, key):
             return copy.deepcopy(hit[1])
         stamp = _stamp(key)                            # taken BEFORE the run: a file written while it runs makes the next call ask again
-        doc = _run(args, stdin, timeout)
+        try:
+            doc = _run(args, stdin, timeout)
+        except CliError as e:
+            if key == ("list",):
+                _real_seen(err=e)
+            raise
+        if key == ("list",):
+            _real_seen(doc)
         with _cl:
             if epoch == _epoch[0]:
                 _cache[key] = (time.time(), copy.deepcopy(doc), stamp)

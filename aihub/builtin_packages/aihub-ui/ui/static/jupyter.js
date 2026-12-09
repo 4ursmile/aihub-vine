@@ -1189,9 +1189,11 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
     if (a.op === "new") {
       const ak = a.after ? keyOf(a.after) : sel, ai = ak ? cs.findIndex((c) => c.key === ak) : -1;
       key = insert(ai < 0 ? cs.length : ai + 1, /^(markdown|md|text)$/.test(a.lang) ? "markdown" : a.lang === "sql" ? "sql" : "code", false, { src: a.src || "" }).key;
+      if (a.lang === "sql" && (a.conn || a.var)) setSql(key, { ...(a.conn ? { conn: a.conn } : {}), ...(a.var ? { var: a.var.replace(/[^A-Za-z0-9_]/g, "") || "df" } : {}) });
     } else {
       key = keyOf(a.cell); if (!key) throw new Error("This notebook has no cell " + a.cell);
       if (a.op === "replace") updU(key, { src: a.src || "" });
+      if (a.op === "replace" && a.lang === "sql" && a.conn) setSql(key, { conn: a.conn });
     }
     await sleep(40);                                                   // the new source reaches cellsRef (runCell reads it there)
     unfoldTo(key); setSel(key); setMdEdit(null);

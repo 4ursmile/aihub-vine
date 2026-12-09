@@ -6,24 +6,30 @@ import { html, useState, useEffect, useRef } from "./vendor/preact-htm.js";
 import { Ic } from "./icons.js";
 import { toast, confirmBox } from "./ui.js";
 import { Md } from "./blocks.js";
+import { LookMsg, newChatId, watch } from "./chatlook.js";
 import { useHl, colorize } from "./code.js";
 import { drag } from "./sqlstudio.js";
 
 const LS = { get(k, d) { try { const v = localStorage.getItem("nbc_" + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { if (v == null) localStorage.removeItem("nbc_" + k); else localStorage.setItem("nbc_" + k, JSON.stringify(v)); } catch (e) { /* private mode */ } } };
-const ROUNDS = 6;                                                            // Auto: at most this many run-and-read rounds per message
+const ROUNDS = 10;                                                           // Auto: at most this many run-and-read rounds per message
 const FENCE = /```([^\n`]*)\n([\s\S]*?)\n?```/g;
+const TOK = /([A-Za-z_]\w*)=(?:"([^"]*)"|'([^']*)'|(\S+))|(\S+)/g;
 const ago = (t) => { const d = (Date.now() / 1000 - (t || 0)); return d < 60 ? "just now" : d < 3600 ? Math.floor(d / 60) + " min ago" : d < 86400 ? Math.floor(d / 3600) + " h ago" : new Date(t * 1000).toLocaleDateString(); };
 
 // the action blocks of a reply: ```python cell=new after=ab12 run``` / ```python cell=ab12``` / ```run cell=ab12```; other fences are just code to show
 export function parseActs(text) {
   const out = []; let m; FENCE.lastIndex = 0;
   while ((m = FENCE.exec(text || ""))) {
-    const tok = m[1].trim().split(/\s+/).filter(Boolean), kv = {}; let lang = "", run = false;
-    tok.forEach((t, i) => { const e = t.indexOf("="); if (e > 0) kv[t.slice(0, e).toLowerCase()] = t.slice(e + 1).replace(/^["'#]|["']$/g, ""); else if (t.toLowerCase() === "run") { if (i === 0) lang = "run"; run = true; } else if (i === 0) lang = t.toLowerCase(); });
+    const kv = {}; let lang = "", run = false, i = 0, tm; TOK.lastIndex = 0;
+    while ((tm = TOK.exec(m[1].trim()))) {
+      if (tm[1]) kv[tm[1].toLowerCase()] = (tm[2] ?? tm[3] ?? tm[4] ?? "").replace(/^#/, "").trim();
+      else { const t = tm[5].toLowerCase(); if (t === "run") { if (i === 0) lang = "run"; run = true; } else if (i === 0) lang = t; }
+      i++;
+    }
     const cell = kv.cell || "";
     const op = lang === "run" ? (cell && cell !== "new" ? "run" : "") : cell === "new" ? "new" : cell ? "replace" : "";
     if (!op) continue;
-    out.push({ start: m.index, end: m.index + m[0].length, op, lang: lang === "run" ? "" : lang, src: op === "run" ? "" : m[2], cell: op === "new" ? "" : cell, after: (kv.after || "").replace(/^#/, ""), run: op === "run" || run });
+    out.push({ start: m.index, end: m.index + m[0].length, op, lang: lang === "run" ? "" : lang, src: op === "run" ? "" : m[2], cell: op === "new" ? "" : cell, after: (kv.after || "").replace(/^#/, ""), conn: kv.conn || "", var: kv.var || "", run: op === "run" || run });
   }
   return out;
 }
@@ -54,7 +60,7 @@ function Reply({ m, i, nb, state, act, busy }) {
 export function NbChat({ server, path, post, nb, sel, run, dock, setDock, close }) {
   const skey = server + "|" + path;
   const [sess, setSess] = useState(null), [list, setList] = useState(null), [hist, setHist] = useState(false), [text, setText] = useState(() => LS.get("draft_" + skey, ""));
-  const [busy, setBusy] = useState(""), [err, setErr] = useState(""), [mode, setMode] = useState(() => LS.get("mode", "ask")), [withFocus, setWithFocus] = useState(true), [pending, setPending] = useState([]);
+  const [busy, setBusy] = useState(""), [err, setErr] = useState(""), [mode, setMode] = useState(() => LS.get("mode", "auto")), [withFocus, setWithFocus] = useState(true), [pending, setPending] = useState([]);
   const [w, setW] = useState(() => LS.get("w", 380));                      // docked width (drag its left edge)
   const dragW = (e) => { const w0 = w; let v = w0; drag(e, "x", (dx) => setW((v = Math.max(300, Math.min(innerWidth * 0.6, w0 - dx)))), () => LS.set("w", Math.round(v))); };
   const [marks, setMarks] = useState({}), keys = useRef({}), stop = useRef(false), box = useRef(), ta = useRef(), sessRef = useRef(null);
@@ -103,14 +109,16 @@ export function NbChat({ server, path, post, nb, sel, run, dock, setDock, close 
       if (r.error) { setErr(r.error); break; }
     }
   };
-  const send = async (body) => {
+  const send = async (body0) => {
+    const body = { ...body0, id: body0.id || newChatId(), mode };
+    const unwatch = watch(post, "jupyter/chat", body.id, (s) => setSess((cur) => (!cur || cur.id === s.id) && s.messages.length >= ((cur && cur.messages.length) || 0) ? s : cur));
     stop.current = false; setErr(""); setBusy("Thinking…");
     try {
       const r = await call(body); use(r.session);
       if (r.error) { setErr(r.error); return; }
       if (mode === "auto") await loop(r.session);
     } catch (e) { setErr(e.message); }
-    finally { setBusy(""); }
+    finally { unwatch(); setBusy(""); }
   };
   const submit = () => {
     const t = text.trim(); if (busy || (!t && !pending.length)) return;
@@ -140,7 +148,7 @@ export function NbChat({ server, path, post, nb, sel, run, dock, setDock, close 
   return html`<div class=${"nbc" + (dock ? " dock" : "")} style=${dock ? "--nbc-w:" + w + "px" : ""} role="dialog" aria-label="Notebook chat" onKeyDown=${(e) => { if (e.key === "Escape" && hist) { e.stopPropagation(); setHist(false); } }}>
     ${dock && html`<div class="nbc-grip" role="separator" aria-orientation="vertical" title="Drag to resize" onPointerDown=${dragW}></div>`}
     <div class="nbc-head">${Ic("sparkles", 15)}<b class="sq-ell grow" title=${sess ? sess.title : ""}>${sess && sess.title ? sess.title : "Notebook chat"}</b>
-      <span class="nbc-mode" role="group" aria-label="Mode"><button class=${mode === "ask" ? "on" : ""} title="Blocks wait for you: Apply / Run on each" onClick=${() => { setMode("ask"); LS.set("mode", "ask"); }}>Ask</button><button class=${mode === "auto" ? "on" : ""} title="Apply and run the blocks at once, send the results back, until done" onClick=${() => { setMode("auto"); LS.set("mode", "auto"); }}>Auto</button></span>
+      <span class="nbc-mode" role="group" aria-label="Mode"><button class=${mode === "ask" ? "on" : ""} title="Blocks wait for you: Apply / Run on each" onClick=${() => { setMode("ask"); LS.set("mode", "ask"); }}>Ask</button><button class=${mode === "auto" ? "on" : ""} title="Agent: looks things up, writes and runs cells, reads the results, until done" onClick=${() => { setMode("auto"); LS.set("mode", "auto"); }}>Agent</button></span>
       <button class=${"ibtn sm" + (hist ? " on" : "")} title="History: this notebook's chats" aria-label="History" onClick=${openHist}>${Ic("clock", 14)}</button>
       <button class="ibtn sm" title="New chat" aria-label="New chat" onClick=${fresh}>${Ic("plus", 14)}</button>
       <button class="ibtn sm" title=${dock ? "Float as a small window" : "Dock beside the notebook"} aria-label="Dock" onClick=${() => setDock(!dock)}>${Ic(dock ? "shrink" : "sidebar", 14)}</button>
@@ -151,12 +159,13 @@ export function NbChat({ server, path, post, nb, sel, run, dock, setDock, close 
           : list.map((r) => html`<div key=${r.id} class=${"nbc-hrow" + (sess && sess.id === r.id ? " on" : "")} role="button" tabindex="0" onClick=${() => load(r.id)} onKeyDown=${(e) => e.key === "Enter" && load(r.id)}>
               <span class="grow sq-ell"><b class="sq-ell">${r.title || "Notebook chat"}</b><small>${ago(r.updated)} · ${r.n} message${r.n === 1 ? "" : "s"}</small></span>
               <button class="ibtn sm bad" title="Delete" aria-label="Delete chat" onClick=${(e) => { e.stopPropagation(); del(r); }}>${Ic("trash", 12)}</button></div>`)}</div>`
-      : !msgs.length ? html`<div class="nbc-empty">${Ic("sparkles", 22)}<b>Work on this notebook with AI</b><span class="mute small">It sees every cell, the one you are on in full, the outputs and errors, and the live variables. Ask it to explain, write or fix cells; in <b>Auto</b> it runs them and reads the results.</span>
+      : !msgs.length ? html`<div class="nbc-empty">${Ic("sparkles", 22)}<b>Work on this notebook with AI</b><span class="mute small">It sees every cell, the one you are on in full, the outputs and errors, and the live variables. Ask it to explain, write or fix cells; it also queries your saved databases and inspects live variables itself. In <b>Agent</b> mode it writes and runs cells and reads the results until done.</span>
           <div class="nbc-sugg">${["Explain the focused cell", "Fix the error in the focused cell", "Add a cell that summarizes the data", "What does this notebook do?"].map((q) => html`<button class="btn sm" onClick=${() => setText(q)}>${q}</button>`)}</div></div>`
       : msgs.map((m, i) => m.role === "assistant" ? html`<${Reply} key=${i} m=${m} i=${i} nb=${api} state=${state} act=${act} busy=${!!busy}/>`
+        : m.role === "look" ? html`<${LookMsg} key=${i} m=${m}/>`
         : m.role === "result" ? html`<details key=${i} class="nbc-res"><summary>${Ic("table", 12)} Notebook result${/FAILED/.test(m.text) ? html` <span class="nbj-bad">· failed</span>` : ""}</summary><pre>${m.text}</pre></details>`
         : html`<div key=${i} class="nbc-msg me">${m.focus && html`<span class="nbc-fchip" title="The focused cell when this was sent">#${nb.numOf(m.focus) || "?"}</span>`}${m.text}</div>`)}
-      ${!hist && busy && html`<div class="nbc-busy"><i class="spin"></i><span class="grow">${busy}</span>${mode === "auto" && html`<button class="btn sm ghost" onClick=${() => { stop.current = true; setBusy("Stopping after this step…"); }}>Stop</button>`}</div>`}
+      ${!hist && busy && html`<div class="nbc-busy"><i class="spin"></i><span class="grow">${busy}</span><button class="btn sm ghost" onClick=${() => { stop.current = true; if (sess) post("jupyter/chat", { op: "stop", id: sess.id }).catch(() => {}); setBusy("Stopping after this step…"); }}>Stop</button></div>`}
       ${!hist && err && html`<div class="nbc-err">${Ic("alert", 13)}<span class="grow">${err}</span>${sess && html`<button class="btn sm" onClick=${retry}>Retry</button>`}</div>`}</div>
     <div class="nbc-foot">
       <div class="nbc-ctx">

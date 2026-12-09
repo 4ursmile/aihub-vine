@@ -16,6 +16,10 @@ os.environ.setdefault("AIHUB_INDEX_VIA", "git")
 
 os.environ.setdefault("AIHUB_POLICY_JUDGE", "off")      # no test may start a real `claude -p` judge
 
+# No test may add the aihub usage hook to the user's own ~/.claude/settings.json (CLI commands re-install it after they run).
+# Tests that point HOME at a temp folder still install and check it there (aihub/cli/hooks.py _blocked).
+os.environ.setdefault("AIHUB_NO_HOOKS_HOME", os.path.expanduser("~"))
+
 # A test git call must never wait for a person. Run from an IDE terminal, git inherits the IDE's GUI askpass (VS Code: GIT_ASKPASS +
 # VSCODE_GIT_*), which opens a login dialog nobody answers and freezes the whole run (local test listeners answer 401 on purpose).
 # Tests that need their own askpass (test_git_login, test_robust) still patch it in for their duration.

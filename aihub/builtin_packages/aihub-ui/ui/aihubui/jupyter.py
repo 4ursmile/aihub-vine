@@ -875,6 +875,61 @@ def namespace(c, kid, wait=0.9, ttl=20):
         return ""
 
 
+_PEEK_DEF = r"""
+def _aihub_peek(src, cap=3500):
+    import ast, contextlib, io, traceback
+    buf, g = io.StringIO(), globals()
+    try:
+        tree = ast.parse(src)
+        last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            exec(compile(tree, "<peek>", "exec"), g)
+            v = eval(compile(ast.Expression(last.value), "<peek>", "eval"), g) if last is not None else None
+        if v is not None:
+            try:
+                import pandas as pd
+                if isinstance(v, (pd.DataFrame, pd.Series)):
+                    with pd.option_context("display.max_rows", 40, "display.max_columns", 30, "display.width", 200):
+                        v = v.to_string(max_rows=40)
+            except Exception:
+                pass
+            buf.write(v if isinstance(v, str) else repr(v))
+    except BaseException:
+        buf.write(traceback.format_exc(limit=4))
+    return buf.getvalue()[-cap:] if len(buf.getvalue()) > cap else buf.getvalue()
+"""
+
+
+def peek(c, kid, code, wait=40):
+    """Run Python in the live kernel without a cell (the notebook chat's `peek` lookup): no history, no output in the notebook.
+    -> (text, ok). Waits behind a running cell up to WAIT seconds."""
+    import ast as _ast
+    ch = channel(c, "k", kid)
+    _, base, _ = ch.read(1 << 60, 0)
+    mid = execute(c, kid, _PEEK_DEF, stdin=False, expr={"out": "_aihub_peek(%r)" % str(code)}, silent=True)
+    end, after = time.time() + wait, base
+    while time.time() < end:
+        items, after, closed = ch.read(after, min(0.5, max(0.05, end - time.time())))
+        for _, e in items:
+            if isinstance(e, dict) and e.get("t") == "execute_reply" and e.get("p") == mid:
+                r = e.get("c") or {}
+                if r.get("status") != "ok":
+                    return "%s: %s" % (r.get("ename") or "error", r.get("evalue") or ""), False
+                d = (r.get("user_expressions") or {}).get("out") or {}
+                if d.get("status") != "ok":
+                    return "%s: %s" % (d.get("ename") or "error", d.get("evalue") or ""), False
+                raw = str((d.get("data") or {}).get("text/plain") or "")
+                try:
+                    text = _ast.literal_eval(raw)
+                except (ValueError, SyntaxError):
+                    text = raw
+                text = str(text)
+                return text or "(no output)", "Traceback (most recent call last)" not in text
+        if closed:
+            break
+    return "the kernel did not answer within %d s (a cell may still be running)" % wait, False
+
+
 _SIGKEY = re.compile(r"^(?:Init signature|Signature|Call signature):\s*(.*)$")
 
 

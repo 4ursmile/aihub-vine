@@ -1,9 +1,12 @@
 """AI Suite (aihub-ui UI_MODE=suite): AI Hub sign-in, one home + server per person behind one front door, isolation, CSRF checks, restart/stop,
 idle stop. A fake hub answers /auth/login and /auth/me; everything lives in a temp folder (no real ~/.aihub, no real hub)."""
 import asyncio
+import base64
+import hashlib
 import http.cookiejar
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -158,6 +161,21 @@ class SuiteLive(unittest.TestCase):
         st, body, _ = self.req(self.ops["alice"], "/hub/api/me")
         me = json.loads(body)
         self.assertEqual((me["user"], me["admin"]), ("alice", True))
+
+    def test_page_assets_are_versioned_and_cached_for_good(self):
+        st, body, h = self.req(self.ops["alice"], "/", headers={"Accept": "text/html"})
+        m = re.search(rb'<script type="importmap">(.*?)</script>', body)
+        imap = json.loads(m.group(1))["imports"]
+        sha = base64.b64encode(hashlib.sha256(m.group(1)).digest()).decode()
+        self.assertIn("'sha256-%s'" % sha, h["Content-Security-Policy"])        # the import map may run, nothing else inline
+        self.assertTrue(imap["./ui.js"].startswith("./ui.js?v="))
+        v = re.search(rb'src="app\.js\?v=([0-9a-f]+)"', body).group(1).decode()
+        st, _, h = self.req(self.ops["alice"], "/app.js?v=" + v)
+        self.assertEqual((st, h.get("Cache-Control")), (200, "public, max-age=31536000, immutable"))
+        st, _, h = self.req(self.ops["alice"], "/app.js?v=00000000")                # not its version: revalidate as before
+        self.assertEqual((st, h.get("Cache-Control")), (200, "no-cache"))
+        st, _, h = self.req(self.ops["alice"], "/app.js")
+        self.assertEqual(h.get("Cache-Control"), "no-cache")
 
     def test_each_person_has_their_own_server_and_home(self):
         for u in ("alice", "bob"):

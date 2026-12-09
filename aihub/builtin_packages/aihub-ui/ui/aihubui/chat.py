@@ -47,8 +47,9 @@ Without the guide: tell the user to type /create-work <description>.
 To change an EXISTING work: the works are JSON files in {WORKS_DIR} (one <id>.json each: id, title, description, nodes, edges; secret values are never in them, "__stored__" marks a saved secret).
 Read the file of the work the user means, then answer with ONE ```workflow block holding the whole updated work WITH its "id": keep the ids of the nodes that stay (their saved secrets
 and credential sets are kept), give new nodes new ids, leave secret fields out. The page shows the changes and an Apply button (and Undo); nothing changes before the user applies it.
-Data: the user's databases are in Data Studio. Run `{SQL_CLI}` with `connections`, `schema [CONN] [--table T]` or `query CONN "SELECT ..." [--limit N]` (read-only) to look at them;
-answer from real rows. For a dashboard the user keeps (it shows in the sidebar, refreshes from the database, publishes as a Space, refreshes on a schedule) read {G_DASH} first.
+Data: the user's databases (Data Studio connections) are your tools: mcp__aihub-data__query (read-only SQL on a named connection, rows back at once),
+mcp__aihub-data__schema and mcp__aihub-data__connections; the connection names are in their descriptions. For a data question call them directly
+(never ask for credentials, never look for config files); answer from real rows. Scripts can use `{SQL_CLI} query CONN "SELECT ..." [--limit N]`. For a dashboard the user keeps (it shows in the sidebar, refreshes from the database, publishes as a Space, refreshes on a schedule) read {G_DASH} first.
 Earlier chats: when the user refers to an earlier conversation ("like last time", "the report we made"), run `{CHAT_CLI} search WORDS` and
 `{CHAT_CLI} show ID` to read it instead of guessing.{MEM_LINE}
 Notebooks: the user's Jupyter servers live on the Notebook page. `{NB_CLI} servers`, `{NB_CLI} ls SERVER [FOLDER]` and `{NB_CLI} run SERVER PATH [--param k=v ...] [--timeout S]` run a notebook on a fresh kernel and print every cell's output and its `result` variable; answer from those real outputs."""
@@ -480,6 +481,14 @@ def _claude_json():
     return _cj["data"]
 
 
+DATA_MCP = "aihub-data"
+
+
+def data_mcp():
+    """The built-in MCP server that exposes the saved Data Studio connections (datamcp.py: query / schema / connections)."""
+    return {"type": "stdio", "command": sys.executable, "args": [os.path.join(os.path.dirname(os.path.abspath(__file__)), "datamcp.py")]}
+
+
 def mcp_config():
     """Path of an --mcp-config file for `claude -p`, or None. The chat runs in its own folder, so servers Claude Code keeps per
     PROJECT (~/.claude.json `projects.<dir>.mcpServers`, the default scope of `claude mcp add`) would never load here: they are
@@ -499,8 +508,7 @@ def mcp_config():
     for n, v in (store.ui_mcp().get("mcpServers") or {}).items():
         if isinstance(v, dict):
             merged[n] = v
-    if not merged:
-        return None
+    merged[DATA_MCP] = data_mcp()                                    # the user's Data Studio connections as tools (always ours)
     path = os.path.join(store.ui_dir(), "mcp.effective.json")
     store._write(path, {"mcpServers": merged})
     return path
@@ -658,6 +666,7 @@ def _spec(sess, model="", effort="", mode="auto", extra_env=None, mcp=None, add_
                 stamp.append(hashlib.sha1(f.read()).hexdigest())
         except OSError:
             pass
+    cmd += ["--allowedTools", "mcp__%s" % DATA_MCP]                  # read-only data tools: never wait for a permission
     if sess.get("work"):                                             # a Works run: nobody can answer a question (auto mode's classifier decides tools)
         cmd += ["--disallowedTools", "AskUserQuestion"]
     env = dict(os.environ)

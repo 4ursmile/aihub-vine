@@ -40,16 +40,18 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections import OrderedDict
 
 from . import access, preload, suitedata
-from .webconst import CSP, GZIP_EXT, PUB_DIR, PUB_PREFIX, STATIC, STATIC_TYPES, asset_ok
+from .webconst import CSP, GZIP_EXT, PUB_DIR, PUB_PREFIX, STATIC, STATIC_TYPES, asset_ok, cache_control, index_page
 
 UI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER_PY = os.path.join(UI_DIR, "server.py")
@@ -66,6 +68,27 @@ DROP_ENV = {"HOME", "USER", "LOGNAME", "USERNAME", "USERPROFILE", "MAIL", "PWD",
             "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "JUPYTER_CONFIG_DIR", "JUPYTER_DATA_DIR", "JUPYTER_RUNTIME_DIR",
             "IPYTHONDIR", "CLAUDE_CONFIG_DIR", "VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME"}
 DROP_PREFIX = ("UI_", "SUITE_", "AIHUB_RUN", "AIHUB_SUITE_", "AIHUB_SERVICE", "AIHUB_BOT", "__CF", "TMUX")
+
+
+_RESOLVED = {}                                        # (root, rel) -> (monotonic time, real path inside root or None)
+RESOLVE_TTL = 5.0
+
+
+def _resolve(root, rel):
+    """The real path of ROOT/REL when it stays inside ROOT, else None. Kept RESOLVE_TTL s: realpath lstat()s every path component, and a
+    page load asks for ~20 files (it was the suite's largest CPU cost per static request); the file itself is still stat()ed every time."""
+    k = (root, rel)
+    now = time.monotonic()
+    hit = _RESOLVED.get(k)
+    if hit and now - hit[0] < RESOLVE_TTL:
+        return hit[1]
+    rootr = os.path.realpath(root)
+    p = os.path.realpath(os.path.join(rootr, rel))
+    p = p if p == rootr or p.startswith(rootr + os.sep) else None
+    if len(_RESOLVED) > 4096:
+        _RESOLVED.clear()
+    _RESOLVED[k] = (now, p)
+    return p
 
 
 def log(*a):
@@ -1171,30 +1194,41 @@ class App:
     def serve_file(self, req, w, root, rel, public=False):
         if req.method not in ("GET", "HEAD"):
             return self.send(w, req, 405, b"", "text/plain")
-        rootr = os.path.realpath(root)
         rel = urllib.parse.unquote(rel)
         if not asset_ok(rel, public=public):                   # web assets only: never the service's code, notes or dotfiles
             return self.send(w, req, 404, b"not found", "text/plain", csp=None)
-        p = os.path.realpath(os.path.join(rootr, rel))
-        if not (p == rootr or p.startswith(rootr + os.sep)) or not os.path.isfile(p):
+        p = _resolve(root, rel)
+        try:
+            st = os.stat(p) if p else None
+        except OSError:
+            st = None
+        if st is None or not stat.S_ISREG(st.st_mode):
             return self.send(w, req, 404, b"not found", "text/plain", csp=None)
         ext = os.path.splitext(p)[1].lower()
         ctype = STATIC_TYPES.get(ext) or mimetypes.guess_type(p)[0] or "application/octet-stream"
-        st = os.stat(p)
         gz = ext in GZIP_EXT and "gzip" in req.h.get("accept-encoding", "") and st.st_size > 1024
-        index = not public and p == os.path.join(os.path.realpath(STATIC), "index.html")
+        index = not public and p == _resolve(STATIC, "index.html")
         tag = '"%x-%x%s%s"' % (st.st_mtime_ns, st.st_size, "-g" if gz else "", "-s" if index else "")
-        head = [("ETag", tag), ("Vary", "Accept-Encoding"), ("Cache-Control", "no-cache"), ("Cross-Origin-Resource-Policy", "same-origin")]
+        cc = "no-cache" if index or root != STATIC else cache_control(req.query, st)   # NAME?v=VERSION (from index.html): a year
+        csp, page = CSP, None
+        if index:                                              # versioned asset URLs + import map: the ETag follows the assets too
+            with open(p, "rb") as f:
+                page = f.read()
+            page = page.replace(b"<title>AI Suite</title>", b"<title>" + html.escape(self.cfg.title).encode() + b"</title>")   # the suite's account menu
+            page = page.replace(b"</body>", b'<script src="hub/static/bar.js" defer></script>\n</body>')            # (sign out, control panel, Jupyter)
+            page, csp = index_page(page, STATIC, CSP)
+            tag = '"s%08x%s"' % (zlib.crc32(page), "-g" if gz else "")
+        head = [("ETag", tag), ("Vary", "Accept-Encoding"), ("Cache-Control", cc), ("Cross-Origin-Resource-Policy", "same-origin")]
         if req.h.get("if-none-match") == tag:
-            return self.send(w, req, 304, b"", ctype, head, csp=CSP)
+            return self.send(w, req, 304, b"", ctype, head, csp=csp)
         key = (p, tag)
         data = self.s.static.get(key)
         if data is None:
-            with open(p, "rb") as f:
-                data = f.read()
-            if index:                                          # the suite's account menu (sign out, control panel, Jupyter)
-                data = data.replace(b"<title>AI Suite</title>", b"<title>" + html.escape(self.cfg.title).encode() + b"</title>")
-                data = data.replace(b"</body>", b'<script src="hub/static/bar.js" defer></script>\n</body>')
+            if page is not None:
+                data = page
+            else:
+                with open(p, "rb") as f:
+                    data = f.read()
             if gz:
                 data = gzip.compress(data, 6, mtime=0)
             if len(self.s.static) > 256:
@@ -1202,7 +1236,7 @@ class App:
             self.s.static[key] = data
         if gz:
             head.append(("Content-Encoding", "gzip"))
-        return self.send(w, req, 200, data, ctype, head, csp=CSP)
+        return self.send(w, req, 200, data, ctype, head, csp=csp)
 
     # ---- proxying
     async def to_ui(self, req, reader, w, name):

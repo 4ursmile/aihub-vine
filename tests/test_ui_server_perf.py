@@ -22,6 +22,9 @@ class ListCache(unittest.TestCase):
         self.addCleanup(setattr, A, "run", A.run)
         A.run = REAL_RUN
         A.invalidate()
+        self.addCleanup(setattr, A, "list_local", A.list_local)
+        A.list_local = lambda: None                                # the CLI-backed cache (used when the files cannot be read: test_ui_list_local)
+        A._real.update(ok=None, at=0.0, busy=False)
         self.calls = []
         self.orig = A._run
 

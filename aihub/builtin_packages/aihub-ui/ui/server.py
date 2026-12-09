@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -36,7 +37,7 @@ if __name__ == "__main__" and os.environ.get("UI_MODE", "").strip().lower() == "
 
 from aihubui import aihub as A, auth, chat, chatshare, codecomplete, dashboards, drawioview, freechat, gitinspect, harness, harnesstools, hubusage, jupyter, jupyterai, magic, mcpclient, nodeenv, officeview, s3studio, searchidx, selfupdate, sources, spacebundle, sqlstudio, store, term, usagereport, workpkg, works as W    # noqa: E402
 from aihubui.secretbox import Box, write_private                  # noqa: E402
-from aihubui.webconst import CSP, GZIP_EXT, PUB_DIR, PUB_PREFIX, STATIC, STATIC_TYPES, asset_ok   # noqa: E402  (shared with the AI Suite front door)
+from aihubui.webconst import CSP, GZIP_EXT, PUB_DIR, PUB_PREFIX, STATIC, STATIC_TYPES, asset_ok, cache_control, index_page   # noqa: E402  (shared with the AI Suite front door)
 
 MAX_BODY = 40 * 1024 * 1024
 TOKEN = secrets.token_urlsafe(32)
@@ -206,7 +207,7 @@ class H(BaseHTTPRequestHandler):
                 body = self._body() if method != "GET" else {}
                 return self._api(method, u.path[5:], q, body)
             if method == "GET":
-                return self._static(u.path)
+                return self._static(u.path, query=u.query)
             self._send(405, b"", "text/plain")
         except Err as e:
             self._json(dict(e.extra, error=str(e)), e.code)
@@ -220,7 +221,7 @@ class H(BaseHTTPRequestHandler):
                 pass
 
     # ---- static and chat files
-    def _static(self, path, public=False):
+    def _static(self, path, public=False, query=""):
         if public:                                       # only the public library folder, never the app itself
             rel = unquote(path[len(PUB_PREFIX):])
             p = store.safe_join(PUB_DIR, rel) if asset_ok(rel, public=True) else None
@@ -235,23 +236,32 @@ class H(BaseHTTPRequestHandler):
         ctype = STATIC_TYPES.get(ext) or mimetypes.guess_type(p)[0] or "application/octet-stream"
         st = os.stat(p)
         gz = ext in GZIP_EXT and "gzip" in (self.headers.get("Accept-Encoding") or "") and st.st_size > 1024
-        tag = '"%x-%x%s"' % (st.st_mtime_ns, st.st_size, "-g" if gz else "")
-        head = {"Content-Security-Policy": CSP, "Cache-Control": "no-cache", "ETag": tag, "Vary": "Accept-Encoding"}   # revalidate: edits show without a restart, an unchanged file costs a 304
+        index = not public and rel == "index.html"
+        tag = '"%x-%x%s%s"' % (st.st_mtime_ns, st.st_size, "-g" if gz else "", "-i" if index else "")
+        # revalidate (edits show without a restart, an unchanged file costs a 304); NAME?v=VERSION from index.html: cached a year
+        head = {"Content-Security-Policy": CSP, "Cache-Control": "no-cache" if index or public else cache_control(query, st), "ETag": tag, "Vary": "Accept-Encoding"}
+        if index:                                    # versioned asset URLs + import map: its ETag must follow the assets, not only the file
+            page, head["Content-Security-Policy"] = index_page(self._read_file(p))
+            tag = head["ETag"] = '"i%08x%s"' % (zlib.crc32(page), "-g" if gz else "")
         if self.headers.get("If-None-Match") == tag:
             return self._send(304, b"", ctype, head)
         key = (p, tag)
         data = _STATIC_CACHE.get(key)
         if data is None:
-            with open(p, "rb") as f:
-                data = f.read()
+            data = page if index else self._read_file(p)
             if gz:
                 data = gzip.compress(data, 6, mtime=0)
-            if len(_STATIC_CACHE) > 64:
+            if len(_STATIC_CACHE) > 256:
                 _STATIC_CACHE.clear()
             _STATIC_CACHE[key] = data
         if gz:
             head["Content-Encoding"] = "gzip"
         self._send(200, data, ctype, head)
+
+    @staticmethod
+    def _read_file(p):
+        with open(p, "rb") as f:
+            return f.read()
 
     def _workfile(self, path):
         parts = path.split("/", 4)                        # '', 'w', sid, sig, rest
@@ -3080,7 +3090,11 @@ def jup_chat(h, q, b):
                 ns = jupyter.namespace(_jc(b), str(b["kid"]))
             except Exception:
                 ns = ""
-        return (jupyterai.chat_send if op == "send" else jupyterai.chat_retry)(BOX, b, ns)
+        peek = None
+        if b.get("kid") and b.get("server"):
+            jc, kid = _jc(b), str(b["kid"])
+            peek = lambda code: jupyter.peek(jc, kid, code)                  # the chat's `peek` lookup (Agent mode, Python kernels)
+        return (jupyterai.chat_send if op == "send" else jupyterai.chat_retry)(BOX, b, ns, peek)
     return jupyterai.chat_op(op, b)
 
 

@@ -15,7 +15,7 @@ def cells(n, focus=None):
             "cells": [{"id": "c%03d" % i, "n": i + 1, "type": "code", "src": ("x%d = %d\n" % (i, i)) * 60, "out": "out %d" % i, "err": "", "ec": i, "run": ""} for i in range(n)]}
 
 
-class ChatTest(unittest.TestCase):
+class ChatBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.old_dir, self.old_ask = store.ui_dir, jupyterai._ask
@@ -31,6 +31,8 @@ class ChatTest(unittest.TestCase):
         store.ui_dir, jupyterai._ask = self.old_dir, self.old_ask
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+
+class ChatTest(ChatBase):
     def test_send_keeps_a_session_with_history(self):
         r = jupyterai.chat_send(None, {"server": "s1", "path": "a/nb.ipynb", "text": "plot the data", "ctx": cells(3, "c001"), "focus": "c001"})
         s = r["session"]
@@ -157,6 +159,28 @@ class RootAndTermTest(unittest.TestCase):
         finally:
             jupyter.channel, jupyter.execute = old
             jupyter._root_cache.clear()
+
+
+class AgenticNotebookTest(ChatBase):
+    def test_peek_only_in_agent_mode_and_connections_listed(self):
+        replies = iter(["```peek\ndf.shape\n```", "It has 3 rows.\n```python cell=new run\ndf.head()\n```"])
+        jupyterai._ask = lambda box, system, prompt, key, tokens, quick=False: (self.prompts.append((system, prompt)) or next(replies), "m", "api")
+        seen = []
+        peek = lambda code: (seen.append(code) or "(3, 2)", True)
+        s = jupyterai.chat_send(None, {"server": "s", "path": "n.ipynb", "text": "how big is df?", "ctx": cells(1), "mode": "auto"}, "", peek)["session"]
+        self.assertEqual(seen, ["df.shape"])
+        self.assertEqual([m["role"] for m in s["messages"]], ["user", "look", "assistant"])
+        self.assertIn("(3, 2)", self.prompts[1][1])
+        self.assertIn("```peek", self.prompts[0][0])
+        self.assertIn("# Data connections", self.prompts[0][1])
+        self.assertIn('```sql cell=new conn="<connection>" var=df run', self.prompts[0][0])
+        self.prompts.clear()
+        jupyterai._ask = lambda box, system, prompt, key, tokens, quick=False: (self.prompts.append((system, prompt)) or "```peek\nx\n```", "m", "api")
+        s = jupyterai.chat_send(None, {"server": "s", "path": "n.ipynb", "text": "ask mode", "ctx": cells(1), "mode": "ask"}, "", peek)["session"]
+        self.assertNotIn("```peek", self.prompts[0][0])                             # Ask mode: no kernel peeks offered or run
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(seen, ["df.shape"])
+        self.assertEqual(s["messages"][-1]["role"], "assistant")
 
 
 if __name__ == "__main__":
