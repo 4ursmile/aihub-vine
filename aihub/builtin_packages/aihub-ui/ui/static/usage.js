@@ -2,7 +2,7 @@
 // Every answer turn and work run is also uploaded to the hub (server side, hubusage.py).
 import { html, useState, useEffect } from "./vendor/preact-htm.js";
 import { Ic } from "./icons.js";
-import { toast, guard, Seg, Modal } from "./ui.js";
+import { toast, guard, Seg, Modal, Skeleton } from "./ui.js";
 
 const usd = (v) => "$" + (v >= 100 ? v.toFixed(0) : v >= 0.01 || !v ? v.toFixed(2) : v.toFixed(3));
 const tok = (n) => (n >= 1e9 ? (n / 1e9).toFixed(1) + "B" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(Math.round(n || 0)));
@@ -156,7 +156,7 @@ export function UsagePage({ api, savePrefs, prefs }) {
   const load = (fresh) => api("usage?days=" + days + (fresh ? "&fresh=1" : "")).then((x) => { setD(x); setErr(""); }).catch((e) => setErr(e.message));
   useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t); }, [days, JSON.stringify(prefs.alerts || [])]);
   if (err && !d) return html`<div class="page"><h1>Usage</h1><p class="tag bad">${err}</p></div>`;
-  if (!d) return html`<div class="page"><h1>Usage</h1><p class="mute">Reading session logs…</p></div>`;
+  if (!d) return html`<div class="page"><h1>Usage</h1><p class="sub">Reading session logs…</p><div class="card"><${Skeleton} lines=${4} wide=${true}/></div></div>`;
   const p = d.periods[per] || d.periods.month || {}, t = p.total || { cost: 0, requests: 0, output: 0, cache_hit: 0, input: 0, cache_read: 0, cache_write: 0 };
   const s = d.sync, items = [{ id: "today", label: "Today" }, { id: "month", label: "This month" }, { id: "last", label: "Last " + days + " days" }, { id: "all", label: "All time" }];
   const saveR = guard(async (alerts) => { if (!(await savePrefs({ alerts }))) return; await load(true); window.dispatchEvent(new Event("aihub-usage")); toast("Alerts saved"); });

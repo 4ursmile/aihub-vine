@@ -1,7 +1,7 @@
 // AI Hub UI. Preact + htm, marked, DOMPurify, highlight.js and OpenUI come from jsDelivr (pinned). No build step, no npm.
 import { h, html, render, useState, useEffect, useRef, useCallback, useMemo } from "./vendor/preact-htm.js";
 import { Ic } from "./icons.js";
-import { toast, guard, setToaster, Seg, Pop, Switch, Modal, ask, confirmBox, AskHost, escPush, useInterval, Num, CtxMenu, menuAt } from "./ui.js";
+import { toast, guard, ToastHost, Collapse, Skeleton, Seg, Pop, Switch, Modal, ask, confirmBox, AskHost, escPush, useInterval, Num, CtxMenu, menuAt } from "./ui.js";
 import { Md, AskCard, WorkRunCard, setWorkMaker, setWorkGetter, setBlockSharer, setNodeHost, RunLog, fmtDur, useTick } from "./blocks.js";
 import * as OUI from "./openui.js";
 import { CodeEditor, useHl, langOf, colorize, splitHl, esc, isMac as isMacUI } from "./code.js";
@@ -17,17 +17,19 @@ function lazy(load, name, inline) {
   return function Lazy(p) {
     const [, bump] = useState(0);
     useEffect(() => { if (!C) load().then((m) => { C = m[name]; bump(1); }).catch((x) => { bad = x.message || "could not load"; bump(1); }); }, []);
-    return C ? h(C, p) : bad ? html`<div class=${inline ? "mute small" : "empty"}><div>${Ic("alert", inline ? 13 : 24)}<div>${bad}</div></div></div>` : inline ? null : html`<div class="empty"><div class="shine">Loading…</div></div>`;
+    return C ? h(C, p) : bad ? html`<div class=${inline ? "mute small" : "empty"}><div>${Ic("alert", inline ? 13 : 24)}<div>${bad}</div></div></div>` : inline ? null : html`<div class="empty"><div class="load-box"><${Skeleton} lines=${3} wide=${true}/></div></div>`;
   };
 }
 // Data Studio, Notebook (+ dataviz, notebook, codebox, sqlintel) and the works node lab are ~470 KB: they load on first use,
 // warmed when the pointer heads for their link and once the browser is idle after start, so opening them stays instant.
-const PAGE_MODS = { sql: () => import("./sqlstudio.js"), notebook: () => import("./jupyter.js"), works: () => import("./nodelab.js") };
+const PAGE_MODS = { sql: () => import("./sqlstudio.js"), s3: () => import("./s3studio.js"), notebook: () => import("./jupyter.js"), works: () => import("./nodelab.js") };
 const warm = (k) => { const f = PAGE_MODS[k]; if (f) f().catch(() => {}); };
-const SqlStudioPage = lazy(PAGE_MODS.sql, "SqlStudioPage"), JupyterPage = lazy(PAGE_MODS.notebook, "JupyterPage");
+const SqlStudioPage = lazy(PAGE_MODS.sql, "SqlStudioPage"), S3StudioPage = lazy(PAGE_MODS.s3, "S3StudioPage"), JupyterPage = lazy(PAGE_MODS.notebook, "JupyterPage");
 const EnvBox = lazy(PAGE_MODS.works, "EnvBox", 1), MagicBar = lazy(PAGE_MODS.works, "MagicBar", 1), CodeField = lazy(PAGE_MODS.works, "CodeField", 1), CodeLab = lazy(PAGE_MODS.works, "CodeLab", 1);
 const DiffView = lazy(() => import("./diff.js"), "DiffView"), GitView = lazy(() => import("./diff.js"), "GitView");
 const Viewer = lazy(() => import("./slides.js"), "Viewer"), Themes = lazy(() => import("./slides.js"), "Themes"), Notebook = lazy(() => import("./notebook.js"), "Notebook");
+const FileBrowser = lazy(() => import("./finder.js"), "FileBrowser", 1);
+const DashPage = lazy(() => import("./dash.js"), "DashPage");
 const isNb = (p) => /\.ipynb$/i.test(p || "");
 
 // ---------- api
@@ -75,8 +77,6 @@ async function api(path, { method = "GET", body, signal } = {}) {
   if (!r.ok) { const er = new Error(d.error || r.statusText); er.status = r.status; throw er; }
   return d;
 }
-// The system's own file/folder dialog (the server runs on this machine). -> path, "" when cancelled, null when this machine has none.
-const nativePick = async (b) => { try { const r = await post("fs/pick", b); return r.unsupported ? null : r.path; } catch (e) { return null; } };
 const post = (p, b) => api(p, { method: "POST", body: b || {} });
 setWorkMaker(async (work) => await post("works/make", { work }));
 setWorkGetter({ get: (id) => api("works/get?id=" + encodeURIComponent(id)).then((d) => d.work || null, (e) => (e.status === 404 || /no such|not found/i.test(e.message || "") ? null : Promise.reject(e))), restore: (id, backup) => post("works/restore", { id, backup }) });
@@ -162,7 +162,7 @@ function AgentsBar({ agents, onStop }) {
 // An agent in the conversation: one card, its own steps folded inside, its report at the end.
 function AgentCard({ a, results, onSend }) {
   const [open, setOpen] = useState(false);
-  return html`<details class=${"agcard " + a.state} onToggle=${(e) => setOpen(e.currentTarget.open)}><summary><span class="wi">${AG_ICON(a.state)}</span><span class="agk">${a.kind}</span><b class="agt">${a.title || "agent"}</b>
+  return html`<details class=${"agcard " + a.state} onToggle=${(e) => setOpen(e.currentTarget.open)}><summary><span class="tchev">${Ic("right", 12)}</span><span class="wi">${AG_ICON(a.state)}</span><span class="agk">${a.kind}</span><b class="agt">${a.title || "agent"}</b>
       <span class="mute small">${a.steps} step${a.steps === 1 ? "" : "s"}${a.state === "run" && a.last ? " · " + a.last : ""}</span></summary>
     ${open && html`<div class="agbody">${a.task && html`<div class="agtask"><span class="mute small">Task</span><div>${a.task.slice(0, 1500)}</div></div>`}
       ${a.rows.filter((e) => e.k === "msg").map((e) => e.blocks.map((b) => b.type === "text" ? html`<div class="agtext"><${Md} text=${b.text}/></div>` : b.type === "tool" ? html`<${ToolRow} b=${b} res=${results[b.id]} hint=${toolHint(b)}/>` : null))}
@@ -418,19 +418,19 @@ function WorkDirDialog({ s, cur, busy, close, saved }) {
   const [v, setV] = useState(s.cwd || ""), [pick, setPick] = useState(false), [wait, setWait] = useState(false);
   const apply = guard(async (val) => { setWait(true); try { const r = await post("sessions/update", { id: s.id, cwd: val }); toast(val ? "Working folder set" : "Back to the private folder"); saved(r.session); } finally { setWait(false); } });
   return html`<${Modal} close=${close}><h1>Working folder</h1><p class="sub">Claude reads and writes files in this folder and the Files tab shows it. A folder that does not exist is created, and the chat moves into a project of the same name in the sidebar.</p>
-    <div class="field"><label>Folder path</label><div class="row"><input class="grow mono" placeholder="/Users/you/projects/my-app" value=${v} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === "Enter" && v.trim() && apply(v)} autofocus/><button class="btn" onClick=${guard(async () => { const p = await nativePick({ dirs: true, start: v || cur, title: "Choose a working folder" }); if (p === null) setPick(true); else if (p) setV(p); })}>${Ic("folder", 14)} Browse…</button></div>
+    <div class="field"><label>Folder path</label><div class="row"><input class="grow mono" placeholder="/Users/you/projects/my-app" value=${v} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === "Enter" && v.trim() && apply(v)} autofocus/><button class="btn" type="button" onClick=${() => setPick(true)}>${Ic("folder", 14)} Browse…</button></div>
       <span class="mute small mono" style="overflow-wrap:anywhere">Now: ${cur}</span></div>
     <p class="mute small">Changing it starts a new Claude session: the conversation so far is carried over as text, and the next message rewrites the prompt cache.</p>
     ${busy && html`<p class="tag bad">This chat is answering. Wait for it to finish.</p>`}
     <div class="row" style="margin-top:14px">${s.cwd && html`<button class="btn" disabled=${wait || busy} onClick=${() => apply("")}>Use the private folder</button>`}<span class="grow"></span><button class="btn" onClick=${close}>Cancel</button><button class="btn acc" disabled=${!v.trim() || wait || busy || v.trim() === (s.cwd || "")} onClick=${() => apply(v)}>${wait ? "Applying…" : "Use this folder"}</button></div>
-    ${pick && html`<${FilePicker} dirs=${true} title="Choose a working folder" start=${v} onPick=${(p) => { setPick(false); setV(p); }} close=${() => setPick(false)}/>`}<//>`;
+    ${pick && html`<${FilePicker} dirs=${true} title="Choose a working folder" start=${v || cur} onPick=${(p) => { setPick(false); setV(p); }} close=${() => setPick(false)}/>`}<//>`;
 }
 // Working folder of a work: every node of every run works in it (Claude / Free chat nodes, programs' workdir, {{run.dir}}); empty = a fresh run folder per run.
 function WorkFolderDialog({ value, close, apply }) {
   const [v, setV] = useState(value || ""), [pick, setPick] = useState(false);
   const done = (x) => { apply(x.trim()); close(); };
   return html`<${Modal} close=${close}><h1>Working folder</h1><p class="sub">Every run of this work reads and writes files in this folder: Claude and Free chat nodes open in it, programs get it as their workdir and templates see it as <code>{{run.dir}}</code>. A folder that does not exist is created when a run starts. Leave it empty to give each run a fresh run folder.</p>
-    <div class="field"><label>Folder path</label><div class="row"><input class="grow mono" placeholder="/Users/you/projects/my-app" value=${v} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === "Enter" && done(v)} autofocus/><button class="btn" onClick=${guard(async () => { const p = await nativePick({ dirs: true, start: v, title: "Choose a working folder for this work" }); if (p === null) setPick(true); else if (p) setV(p); })}>${Ic("folder", 14)} Browse…</button></div></div>
+    <div class="field"><label>Folder path</label><div class="row"><input class="grow mono" placeholder="/Users/you/projects/my-app" value=${v} onInput=${(e) => setV(e.target.value)} onKeyDown=${(e) => e.key === "Enter" && done(v)} autofocus/><button class="btn" type="button" onClick=${() => setPick(true)}>${Ic("folder", 14)} Browse…</button></div></div>
     <p class="mute small">Runs share the folder, so two runs at the same time write to the same files. The folder is not part of a shared work package.</p>
     <div class="row" style="margin-top:14px">${value && html`<button class="btn" onClick=${() => done("")}>Use run folders</button>`}<span class="grow"></span><button class="btn" onClick=${close}>Cancel</button><button class="btn acc" disabled=${!v.trim() || v.trim() === (value || "")} onClick=${() => done(v)}>Use this folder</button></div>
     ${pick && html`<${FilePicker} dirs=${true} title="Choose a working folder" start=${v} onPick=${(p) => { setPick(false); setV(p); }} close=${() => setPick(false)}/>`}<//>`;
@@ -503,7 +503,7 @@ function TermPane({ id, tid, active, onEnd, onId }) {
         let attach = n === 0 && tid ? tid : "";
         if (attach) { try { const r = await api(`term/read?id=${attach}&after=999999999999&wait=0`); if (r.code != null) attach = ""; } catch (e) { attach = ""; } }      // gone or ended: a fresh shell
         if (gone) return;
-        const x = await runInstall(host.current, attach ? { attach } : { shell: true, session: id }, { post, api }, (code) => { if (!gone) { setEnded(code); onEnd(code); } });
+        const x = await runInstall(host.current, attach ? { attach, shell: true } : { shell: true, session: id }, { post, api }, (code) => { if (!gone) { setEnded(code); onEnd(code); } });
         if (gone) { x.detach(); return; }
         tm.current = x; onId(x.id);
       } catch (e) { if (!gone) { toast(e.message || "Cannot open a terminal"); setEnded(-1); onEnd(-1); } }
@@ -541,7 +541,7 @@ function ChatTerm({ id, show, hide }) {
     ${!full && html`<div class="ct-grip" onPointerDown=${drag}></div>`}
     <div class="ct-h"><div class="ct-tabs" role="tablist">${tabs.map((t) => html`<div key=${t.k} role="tab" aria-selected=${act === t.k} class=${"ct-tab" + (act === t.k ? " on" : "") + (ex[t.k] != null ? " dead" : "")} onClick=${() => setAct(t.k)} title=${ex[t.k] != null ? "Exited (" + ex[t.k] + ")" : "Terminal " + t.no + " (keeps running when you leave the chat)"}><span>Terminal ${t.no}</span><button class="ct-x" title="End this shell" aria-label=${"End terminal " + t.no} onClick=${(e) => { e.stopPropagation(); kill(t.k); }}>${Ic("x", 11)}</button></div>`)}</div>
       <button class="ibtn sm" title="New terminal" aria-label="New terminal" onClick=${add}>${Ic("plus", 14)}</button><span class="grow" style="flex:1"></span>
-      <span class="ct-hint small mute">→ accepts grey text · Ctrl+Space commands, files, history · # describe a command</span>
+      <span class="ct-hint small mute">↑↓ history · Ctrl+Space browse · → accepts grey text · # describe a command</span>
       <button class="ibtn sm" title=${full ? "Exit full screen" : "Full screen"} aria-label=${full ? "Exit full screen" : "Full screen"} aria-pressed=${full} onClick=${toggleFull}>${Ic(full ? "shrink" : "expand", 14)}</button>
       <button class="ibtn sm" title="Hide the panel (shells keep running)" aria-label="Hide the panel" onClick=${() => { if (full) toggleFull(); hide(); }}>${Ic("down", 14)}</button></div>
     <div class="ct-panes">${tabs.map((t) => html`<${TermPane} key=${t.k} id=${id} tid=${t.tid} active=${act === t.k} onId=${(tid) => setTid(t.k, tid)} onEnd=${(c) => setEx((x) => ({ ...x, [t.k]: c }))}/>`)}</div></div>`;
@@ -549,7 +549,7 @@ function ChatTerm({ id, show, hide }) {
 
 function ToolRow({ b, res, hint }) {
   const [open, setOpen] = useState(false);                                // the JSON is only built while the row is open
-  return html`<details class="tool" onToggle=${(e) => setOpen(e.currentTarget.open)}><summary>${Ic("terminal", 14)}<b>${b.name}</b> <span class="mute" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${hint}</span>${res && res.error ? html`<span class="tag bad">error</span>` : ""}</summary>${open && html`<pre>${JSON.stringify(b.input, null, 2).slice(0, 3000)}${res ? "\n— result —\n" + res.text : ""}</pre>`}</details>`;
+  return html`<details class="tool" onToggle=${(e) => setOpen(e.currentTarget.open)}><summary><span class="tchev">${Ic("right", 12)}</span>${Ic("terminal", 14)}<b>${b.name}</b> <span class="mute" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${hint}</span>${res && res.error ? html`<span class="tag bad">error</span>` : ""}</summary>${open && html`<pre>${JSON.stringify(b.input, null, 2).slice(0, 3000)}${res ? "\n— result —\n" + res.text : ""}</pre>`}</details>`;
 }
 // One poller per generate job, alive until the job ends or is cancelled: a chat switch only re-attaches the progress bar, so the result is announced once.
 const genJobs = new Map();
@@ -581,7 +581,7 @@ function cleanBlocks(blocks, hist, i) {
   return blocks.filter((b) => { if (!isAsk(b)) return true; if (own || (b.id && (before.has(b.id) || seen.has(b.id)))) return false; if (b.id) seen.add(b.id); return true; });
 }
 
-function Chat({ id, boot, refresh, newChat, prefs, savePrefs, slash, onMenu, onBusy, onImport, onIncog }) {
+function Chat({ id, boot, refresh, newChat, prefs, savePrefs, slash, onMenu, onBusy, onImport, onIncog, onSpot }) {
   const [s, setS] = useState(null), [hist, setHist] = useState([]), [files, setFiles] = useState([]), [dirs, setDirs] = useState([]), [sig, setSig] = useState("");
   const [live, setLive] = useState({ text: "", think: "" }), [busy, setBusy] = useState(false), [text, setText] = useState(() => pref("draft_" + id, ""));
   const [model, setModel] = useState(pref("model", "")), [effort, setEffort] = useState(pref("effort", "")), [mode, setMode] = useState(pref("mode", "auto"));
@@ -718,6 +718,10 @@ function Chat({ id, boot, refresh, newChat, prefs, savePrefs, slash, onMenu, onB
     if (override === undefined) setQPause(false);                  // a message you send yourself resumes a queue paused by Stop
     return doSend(override, opts).then(() => true);
   };
+  // Typing in a chat starts its claude process on the server (Claude Code engine) and readies the Data Studio schemas, so the message
+  // does not wait ~5 s for claude to boot or seconds for a schema (once a minute at most; the server decides what to start).
+  const warmAt = useRef({ k: "", t: 0 });
+  const warmUp = () => { if (busyRef.current) return; const k = [model, effort, mode].join("|"), now = Date.now(); if (warmAt.current.k === k && now - warmAt.current.t < 60000) return; warmAt.current = { k, t: now }; post("chat/warm", { id, model, effort, mode, engine: engineNow.current }).catch(() => {}); };
   const askBtw = guard(async (q) => {
     if (ownEngine(engineNow.current)) return toast("/btw works in Claude Code mode");
     const key = Math.random().toString(36).slice(2), up = (p) => setBtws((l) => l.map((x) => (x.key === key ? { ...x, ...p } : x)));
@@ -767,6 +771,7 @@ function Chat({ id, boot, refresh, newChat, prefs, savePrefs, slash, onMenu, onB
           const f = ev.items.find((x) => /\.(html?|svg)$/i.test(x.path)) || ev.items.find((x) => /\.md$/i.test(x.path)); if (f && engineNow.current === "free" && !dirtyRef.current) { setPrev(f.path); setTab("preview"); setOpen(true); }
         }
         else if (ev.k === "compact") { setHist((h) => [...h, ev]); if (actRef.current && actRef.current.k === "compact") setActK({ k: "think" }); }
+        else if (ev.k === "tool_result" && /under Dashboards/.test(ev.text || "")) { setHist((h) => [...h, ev]); window.dispatchEvent(new Event("aihub-dash")); }      // the chat saved a dashboard: the sidebar shows it now
         else if (ev.k === "tool_result" || ev.k === "result" || ev.k === "note" || ev.k === "perm" || ev.k === "perm_answer") { setHist((h) => [...h, ev]); if (ev.k === "result") window.dispatchEvent(new Event("aihub-turn")); }     // a turn ended: the price alerts may have news
         else if (ev.k === "user") { setHist((h) => [...h, ev]); setHints((l) => { const i = l.indexOf(ev.text); return i < 0 ? l.slice(1) : l.filter((_, j) => j !== i); }); }       // Claude read a message sent mid-answer
         else if (ev.k === "hint_lost") { setHints((l) => l.filter((x) => x !== ev.text)); addQueue({ text: ev.text, atts: [], cmd: false }, true); toast("Your message came too late for this answer: it is first in the queue"); }
@@ -999,7 +1004,7 @@ function Chat({ id, boot, refresh, newChat, prefs, savePrefs, slash, onMenu, onB
   const histEl = useMemo(() => hist.map((e, i) => e.parent || e.k === "task" ? null : e.k === "user" ? html`<div class="msg user">${edit && edit.i === i ? null : acts(e, i, true)}${edit && edit.i === i ? html`<div class="bub editing"><textarea rows="3" value=${edit.text} autofocus onInput=${(x) => setEdit({ ...edit, text: x.target.value })} onKeyDown=${(x) => { if (x.key === "Escape") setEdit(null); else if (x.key === "Enter" && (x.metaKey || x.ctrlKey)) saveEdit(); }}></textarea>
             <div class="row" style="justify-content:flex-end;gap:8px;margin-top:6px"><button class="btn" onClick=${() => setEdit(null)}>Cancel</button><button class="btn acc" disabled=${!edit.text.trim()} onClick=${saveEdit}>Resend</button></div></div>` : html`<div class="bub">${e.hint && html`<div class="htag">${Ic("bolt", 11)} sent while Claude was working</div>`}${e.text}${(e.files || []).map((f) => html`<div class="chip" style="margin-top:6px">${Ic("clip", 12)} ${f.split("/").pop()}</div>`)}</div>`}</div>`
           : e.k === "msg" ? html`<div class="msg bot"><div class="body">${acts(e, i, true)}${cleanBlocks(e.blocks, hist, i).map((b) => b.type === "text" ? html`<${Md} text=${b.text} onRender=${showEl} onSend=${(t) => sendRef.current(t)}/>`
-              : b.type === "thinking" ? html`<details class="thinkd"><summary>${Ic("sparkles", 13)} <b>Reasoning</b> <span class="mute small">${words(b.text)} words</span></summary><div class="thinkb">${b.text}</div></details>`
+              : b.type === "thinking" ? html`<details class="thinkd"><summary><span class="tchev">${Ic("right", 12)}</span>${Ic("sparkles", 13)} <b>Reasoning</b> <span class="mute small">${words(b.text)} words</span></summary><div class="thinkb">${b.text}</div></details>`
               : b.name === "AskUserQuestion" && b.input && b.input.questions ? html`<${AskCard} spec=${b.input} onSend=${(t) => sendRef.current(t)} locked=${busy || hist.slice(i + 1).some((x) => x.k === "user")}/>`
               : AGENT_TOOLS.has(b.name) ? html`<${AgentCard} a=${agentOf(b, results, kids, tasks, busy)} results=${results} onSend=${(t) => sendRef.current(t)}/>`
               : html`<${ToolRow} b=${b} res=${results[b.id]} hint=${toolHint(b)}/>`)}</div></div>`
@@ -1019,10 +1024,10 @@ function Chat({ id, boot, refresh, newChat, prefs, savePrefs, slash, onMenu, onB
                   : busy ? html`<button class=${"btn" + (del ? " bad" : " acc")} onClick=${() => permit(e.id, "allow")}>${Ic("check", 13)} ${del ? "Delete" : "Allow once"}</button>${e.prefix && html`<button class="btn" title="Commands starting with this run without asking in this chat (never deletes)" onClick=${() => permit(e.id, "always")}>Always allow <code>${e.prefix}</code></button>`}<button class="btn" onClick=${() => permit(e.id, "deny")}>${Ic("x", 13)} Deny</button>`
                   : html`<span class="tag">not answered</span>`}</div></div></div>`; })()
           : e.k === "perm_answer" ? null
-          : e.k === "note" ? html`<div class="note-line">${Ic("info", 14)} ${e.text}</div>`
+          : e.k === "note" ? html`<div class="note-line">${Ic(e.data ? "database" : "info", 14)} ${e.text}</div>`
           : e.k === "compact" ? html`<div class="note-line">${Ic("compact", 14)} Context compacted · ${num(e.pre)} → ${num(e.post)} tokens (${e.trigger})</div>`
           : e.k === "error" ? html`<div class="msg"><span class="tag bad">${Ic("alert", 12)} error</span> ${linkify(e.text)} ${e.auth && html`<button class="btn" onClick=${() => setSignin(true)}>Sign in</button>`}</div>` : null), [hist, busy, edit, sig, boot]);
-  if (!s) return missing ? html`<div class="empty"><div>${Ic("alert", 28)}<h1>Chat not found</h1><p class="mute">${missing}</p><div class="row" style="justify-content:center;gap:8px"><button class="btn acc" onClick=${newChat}>${Ic("plus", 14)} New chat</button><button class="btn" onClick=${load}>${Ic("refresh", 14)} Try again</button></div></div></div>` : html`<div class="empty"><div>${Ic("sparkles", 28)}<div>Loading…</div></div></div>`;
+  if (!s) return missing ? html`<div class="empty"><div>${Ic("alert", 28)}<h1>Chat not found</h1><p class="mute">${missing}</p><div class="row" style="justify-content:center;gap:8px"><button class="btn acc" onClick=${newChat}>${Ic("plus", 14)} New chat</button><button class="btn" onClick=${load}>${Ic("refresh", 14)} Try again</button></div></div></div>` : html`<div class="empty"><div class="load-box">${Ic("logo", 30, "lgm lg-think")}<${Skeleton} lines=${3} wide=${true}/></div></div>`;
   return html`<div class="chatwrap">${signin && html`<${SignIn} close=${() => setSignin(false)}/>`}
     <div class=${"chat" + (engine === "claude" ? " eng-claude" : "") + (incog ? " incog" : "")}>
       ${pickF && html`<${FilePicker} ext="" title=${pickF === "dir" ? "Choose a folder to mention" : "Choose a file to mention"} start=${dirInfo.dir || ""} dirs=${pickF === "dir"} onPick=${(p) => { const kind = pickF === "dir" ? "@folder:" : "@file:"; setPickF(false); const d = (dirInfo.dir || "").replace(/\\/g, "/").replace(/\/+$/, ""), q = p.replace(/\\/g, "/"); setText((t) => (t && !/\s$/.test(t) ? t + " " : t) + kind + (d && q.startsWith(d + "/") ? q.slice(d.length + 1) : q) + " "); ta.current && ta.current.focus(); }} close=${() => setPickF(false)}/>`}
@@ -1033,6 +1038,7 @@ function Chat({ id, boot, refresh, newChat, prefs, savePrefs, slash, onMenu, onB
       ${dlg === "dir" && html`<${WorkDirDialog} s=${s} cur=${dirInfo.dir} busy=${busy} close=${() => setDlg(null)} saved=${(n) => { setDlg(null); setS(n); load(); refresh(); }}/>`}
       ${dlg === "soul" && html`<${SoulDialog} s=${s} busy=${busy} close=${() => setDlg(null)} saved=${(n) => { setDlg(null); setS(n); load(); }}/>`}
       <div class="chat-top"><button class="ibtn burger" title="Chats and pages" aria-label="Chats and pages" onClick=${onMenu}>${Ic("menu", 18)}</button><b class="grow ctitle" title="Rename" onClick=${rename}>${s.title}</b>${incog ? html`<button class="incog-pill" title="Incognito: not in the sidebar or search, removed with its files when you leave this chat. Click to keep it." aria-label="Incognito chat. Keep this chat" onClick=${() => setIncog(false)}>${Ic("incognito", 15)}<span>Incognito</span><span class="kp">Keep</span></button>` : !hist.length && !busy && !s.started && html`<button class="ibtn" title="Make this chat incognito (not saved)" aria-label="Make this chat incognito" onClick=${() => setIncog(true)}>${Ic("incognito", 17)}</button>`}<button class="ibtn" title="Rename chat" aria-label="Rename chat" onClick=${rename}>${Ic("edit", 16)}</button><button class="ibtn" title="Share or export this chat" aria-label="Share or export this chat" onClick=${sendOut}>${Ic("share", 16)}</button><button class="ibtn" title="Import a chat (link, text or file)" aria-label="Import a chat" onClick=${onImport}>${Ic("import", 16)}</button>
+        <i class="tsep" aria-hidden="true"></i>
         <span class="dirwrap">${(() => { const fresh = !hist.length && !busy && !hintOff; return html`<button class=${"dirchip" + (s.cwd ? " set" : "") + (fresh ? " nudge" : "")} title=${"Working folder: " + dirInfo.dir + "\nClick to change"} onClick=${() => { setHintOff(true); setDlg("dir"); }}>${Ic("folder", fresh ? 17 : 14)}<span>${s.cwd ? baseName(s.cwd) : "Private folder"}</span></button>${fresh && !s.cwd && html`<div class="tip-hint" role="tooltip"><b>Choose a project</b><span>Pick your work project folder, or stay in the blank private one.</span><div class="row" style="gap:6px;margin-top:8px"><button class="btn acc" onClick=${() => { setHintOff(true); setDlg("dir"); }}>Choose project</button><button class="btn" onClick=${() => setHintOff(true)}>Blank</button></div></div>`}`; })()}</span>
         <button class=${"ibtn" + (s.soul != null ? " on" : "")} title=${s.soul != null ? "This chat has its own soul" : "Soul for this chat"} aria-label="Soul for this chat" onClick=${() => setDlg("soul")}>${Ic("user", 16)}</button>
         <button class="ibtn" title="Reload soul and notes (rewrites cache)" aria-label="Reload soul and notes (rewrites cache)" onClick=${refreshMem}>${Ic("refresh", 16)}</button>
@@ -1041,7 +1047,8 @@ function Chat({ id, boot, refresh, newChat, prefs, savePrefs, slash, onMenu, onB
         <button class=${"ibtn cvb" + (!hist.length && !busy && !open && !hintOff ? " nudge" : "")} title=${files.length ? `Canvas - ${files.length} file${files.length > 1 ? "s" : ""}` : "Canvas"} aria-label="Canvas" aria-pressed=${open} onClick=${() => setOpen(!open)} style=${open ? "color:var(--accent2)" : ""}>${Ic("panel", 18)}${files.length > 0 && !open && html`<i class="cnt">${files.length}</i>`}</button></div>
       <div class="msgs" ref=${msgsRef} onScroll=${onScroll}><div class="col">
         ${!hist.length && !busy && incog && html`<div class="hello incog-hello"><div><span class="herologo">${Ic("incognito", 40)}</span><h1>Incognito chat</h1><p>Not shown in the sidebar or search. When you leave it, the chat, its private folder and Claude Code's transcript are removed.<br/><span class="mute small">Token usage is still counted. A project folder you choose is never deleted.</span></p></div></div>`}
-        ${!hist.length && !busy && !incog && html`<div class="hello"><div><span class="herologo">${Ic("logo", 44, "")}</span><h1>What shall we work on?</h1><p>Claude Code runs in this chat's own folder with every skill, agent and MCP server aihub installed.<br/>Type <span class="kbd">/</span> for commands.</p></div></div>`}
+        ${!hist.length && !busy && !incog && html`<div class="hello"><div><span class="herologo">${Ic("logo", 44, "")}</span><h1>What shall we work on?</h1><p>Claude Code runs in this chat's own folder with every skill, agent and MCP server aihub installed.</p>
+          <div class="hello-tips"><button type="button" class="htip" onClick=${() => { setText((t) => t || "/"); ta.current && ta.current.focus(); }}><kbd>/</kbd> Commands</button><button type="button" class="htip" onClick=${() => { setText((t) => (t && !/\s$/.test(t) ? t + " @" : t + "@")); ta.current && ta.current.focus(); }}><kbd>@</kbd> Mention files &amp; notes</button>${onSpot && html`<button type="button" class="htip" onClick=${onSpot}><kbd>${isMacUI ? "⌘K" : "Ctrl K"}</kbd> Search</button>`}</div></div></div>`}
         ${histEl}
         ${gen && html`<${GenBar} gen=${gen}/>`}
         ${live.text && html`<div class="msg bot"><div class="body"><${Md} live=${true} text=${live.text} onRender=${showEl}/></div></div>`}
@@ -1061,7 +1068,7 @@ function Chat({ id, boot, refresh, newChat, prefs, savePrefs, slash, onMenu, onB
         <div class=${"box" + (busy ? " busy" : "")} onDragOver=${(e) => e.preventDefault()} onDrop=${(e) => { e.preventDefault(); pick(e.dataTransfer.files); }}>
           ${(sm || mm) && html`<${SlashMenu} items=${menuItems} idx=${sidx} pick=${pickSlash} at=${!!mm}/>`}
           ${att.length ? html`<div>${att.map((a, i) => html`<span class="chip">${a.type.startsWith("image/") ? html`<img src=${a.url} height="16"/>` : Ic("file", 12)} ${a.name} <button type="button" class="chipx" aria-label=${"Remove " + a.name} onClick=${() => setAtt(att.filter((_, j) => j !== i))}>${Ic("x", 12)}</button></span>`)}</div>` : ""}
-          <textarea ref=${ta} rows="1" placeholder=${ownEngine(engine) ? (busy ? (engine === "harness" ? "Tell AIHubness while it works (read at its next step) · Alt+Enter queues it for after…" : "Queue a message for when the answer ends…") : engine === "harness" ? "Ask AIHubness…  (files and commands in the working folder, light on tokens)" : "Ask the model directly…  (no tools, no files)") : busy ? tipOf(BUSY_TIPS, tipN) : hist.length ? "Message Claude…   @ for files, chats, notes, Spaces · Tip: " + tipOf(TIPS, tipN) : "Message Claude…   / for commands, @ for files, chats, notes and Spaces"} value=${text} onInput=${(e) => { setText(e.target.value); e.target.style.height = "auto"; e.target.style.height = Math.min(e.target.scrollHeight, 240) + "px"; }}
+          <textarea ref=${ta} rows="1" placeholder=${ownEngine(engine) ? (busy ? (engine === "harness" ? "Tell AIHubness while it works (read at its next step) · Alt+Enter queues it for after…" : "Queue a message for when the answer ends…") : engine === "harness" ? "Ask AIHubness…  (files and commands in the working folder, light on tokens)" : "Ask the model directly…  (no tools, no files)") : busy ? tipOf(BUSY_TIPS, tipN) : hist.length ? "Message Claude…   @ for files, chats, notes, Spaces · Tip: " + tipOf(TIPS, tipN) : "Message Claude…   / for commands, @ for files, chats, notes and Spaces"} value=${text} onFocus=${warmUp} onInput=${(e) => { warmUp(); setText(e.target.value); e.target.style.height = "auto"; e.target.style.height = Math.min(e.target.scrollHeight, 240) + "px"; }}
             onPaste=${(e) => { const f = [...e.clipboardData.files]; if (f.length) { e.preventDefault(); pick(f); } }} onKeyDown=${onKey}></textarea>
           <div class="tools">
             <button class="ibtn" title="Attach files" aria-label="Attach files" onClick=${() => fileIn.current && fileIn.current.click()}>${Ic("clip", 17)}</button><input type="file" multiple hidden ref=${fileIn} onChange=${(e) => { pick(e.target.files); e.target.value = ""; }}/>
@@ -1441,13 +1448,14 @@ function PromptBox({ f, val, set, ctx, one }) {
     <div class="pbx-tip mute small">${[assist.includes("file") && html`<span><mark class="t-file">@file</mark> a path</span>`, assist.includes("skill") && html`<span><mark class="t-skill">/skill</mark> a skill</span>`, assist.some((a) => a === "input" || a === "data") && html`<span>Ctrl+Space: all variables</span>`]}</div></div>`;
 }
 function Field({ f, v, set, boot, stored, ctx, inherit, via, onExpand, docKey, runnable }) {
+  const [pick, setPick] = useState(false);
   const from = inherit !== undefined && (v === undefined || v === "");                 // empty here: the saved node's value is used
   const val = from && !f.secret ? inherit : v === undefined ? f.default ?? "" : v;
   stored = stored || (from && f.secret && inherit === "__stored__");
   const common = { value: val, onInput: (e) => set(e.target.value) };
   return html`<div class=${"field" + (from ? " inh" : "")}><label>${f.label}${f.required ? " *" : ""}${from ? html` <span class="tag" title=${"Comes from the " + (via ? via : "saved node") + ". Type here to override it for this node only."}>${Ic("key", 10)} ${via || "saved"}</span>` : v !== undefined && v !== "" && inherit !== undefined ? html` <button type="button" class="lnk small" title="Use the inherited value again" onClick=${() => set("")}>reset</button>` : ""}</label>
     ${(f.type === "textarea" || (f.type === "text" && !f.secret)) && f.assist && f.assist.length && ctx ? html`<${PromptBox} f=${f} val=${String(val)} set=${set} ctx=${ctx} one=${f.type === "text"}/>`
-    : f.type === "folder" ? html`<div class="row" style="gap:6px">${f.assist && f.assist.length && ctx ? html`<div class="grow"><${PromptBox} f=${f} val=${String(val)} set=${set} ctx=${ctx} one=${true}/></div>` : html`<input class="grow" type="text" ...${common}/>`}<button class="btn" type="button" onClick=${async () => { const p = await nativePick({ dirs: true, start: String(val).replace(/^@/, ""), title: "Choose a working folder" }); if (p) set(p); }}>${Ic("folder", 14)} Browse…</button></div>`
+    : f.type === "folder" ? html`<div class="row" style="gap:6px">${f.assist && f.assist.length && ctx ? html`<div class="grow"><${PromptBox} f=${f} val=${String(val)} set=${set} ctx=${ctx} one=${true}/></div>` : html`<input class="grow" type="text" ...${common}/>`}<button class="btn" type="button" onClick=${() => setPick(true)}>${Ic("folder", 14)} Browse…</button>${pick && html`<${FilePicker} dirs=${true} title="Choose a working folder" start=${String(val).replace(/^@/, "")} onPick=${(p) => { setPick(false); set(p); }} close=${() => setPick(false)}/>`}</div>`
     : f.type === "code" ? (onExpand ? html`<${CodeField} f=${f} val=${String(val)} set=${set} docKey=${docKey || f.name} onExpand=${onExpand} runnable=${runnable}/>`
       : html`<textarea class="codebox" rows="16" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" ...${common}></textarea>`)
     : f.type === "textarea" ? html`<textarea rows="5" ...${common}></textarea>${onExpand ? html`<div class="row" style="justify-content:flex-end"><button type="button" class="lnk small" title="Edit it in a large editor" onClick=${onExpand}>${Ic("expand", 11)} Expand</button></div>` : ""}`
@@ -2019,21 +2027,7 @@ function HelperStatus() {
       ${st.last_error && html`<div class="mute small">${linkify(st.last_error.slice(0, 300))}</div>`}</div>
     <button class="btn" onClick=${guard(async () => { const r = await post("auth/check"); setSt(r.status); toast(r.ok ? "Key helper works" : "Sign-in needed"); })}>Check</button><button class="btn acc" onClick=${() => setDlg(true)}>Sign in</button>${dlg && html`<${SignIn} close=${() => setDlg(false)}/>`}</div>`;
 }
-function FilePicker({ start, ext = ".json", title = "Choose a file", onPick, close, dirs = false }) {
-  const [d, setD] = useState(null), [sel, setSel] = useState(""), [bad, setBad] = useState("");
-  const go = async (p) => { try { setD(await api("fs/list?ext=" + encodeURIComponent(ext) + (dirs ? "&dirs=1" : "") + "&path=" + encodeURIComponent(p || ""))); setSel(""); setBad(""); } catch (x) { setBad(x.message || "Cannot list this folder"); if (d) toast(x.message); } };
-  useEffect(() => { go(start); }, []);
-  if (!d) return html`<${Modal} close=${close}><h1>${title}</h1>${bad ? html`<p class="tag bad">${bad}</p><div class="row" style="margin-top:14px"><span class="grow"></span><button class="btn" onClick=${() => go("")}>Try the home folder</button><button class="btn" onClick=${close}>Close</button></div>` : html`<div class="shine">Loading…</div>`}<//>`;
-  const under = d.path.toLowerCase().startsWith(d.home.toLowerCase()), parts = d.path.slice(under ? d.home.length : 0).split(/[\\/]/).filter(Boolean); let acc = under ? d.home : "";
-  const sep = d.path.includes("\\") ? "\\" : "/", full = (n) => d.path + (d.path.endsWith(sep) ? "" : sep) + n;
-  return html`<${Modal} wide=${true} close=${close}><h1>${title}</h1>
-    <div class="crumbs"><button type="button" class="lnk" onClick=${() => go(d.home)}>${Ic("folder", 13)} Home</button>${parts.map((p) => { acc = acc ? acc + (acc.endsWith(sep) ? "" : sep) + p : (/^[A-Za-z]:$/.test(p) ? p + sep : sep + p); const here = acc; return html`<span class="mute">/</span><button type="button" class="lnk" onClick=${() => go(here)}>${p}</button>`; })}</div>
-    <div class="row small" style="gap:8px;margin:6px 0">${d.places.map((pl) => html`<button class="btn" style="padding:3px 10px" onClick=${() => go(pl.path)}>${pl.name}</button>`)}<span class="mute">${dirs ? "Only folders are shown." : "Only files ending " + ext + " are shown. Contents are never displayed."}</span></div>
-    <div class="fpl">${d.parent && html`<div class="fpr" onClick=${() => go(d.parent)}>${Ic("up", 15)}<span class="grow">..</span></div>`}
-      ${d.items.map((i) => html`<div class=${"fpr" + (sel === i.name ? " on" : "")} onClick=${() => (i.dir ? go(full(i.name)) : setSel(i.name))} onDblClick=${() => !i.dir && onPick(full(i.name))}>${Ic(i.dir ? "folder" : "file", 15)}<span class="grow">${i.name}</span>${!i.dir && html`<span class="mute small">${num(i.size)}B</span>`}</div>`)}
-      ${!d.items.length && html`<p class="mute small" style="padding:14px">Nothing here.</p>`}</div>
-    <div class="row" style="margin-top:14px"><span class="grow mono small" style="overflow:hidden;text-overflow:ellipsis">${sel ? full(sel) : d.path}</span><button class="btn" onClick=${close}>Cancel</button>${dirs ? html`<button class="btn acc" onClick=${() => onPick(d.path)}>Use this folder</button>` : html`<button class="btn acc" disabled=${!sel} onClick=${() => onPick(full(sel))}>Use this file</button>`}</div><//>`;
-}
+const FilePicker = (props) => html`<${FileBrowser} api=${api} post=${post} ...${props}/>`;
 const WINDOWS = [[200000, "200K tokens"], [500000, "500K tokens"], [1000000, "1M tokens (default)"], [2000000, "2M tokens"]];
 const UPD_STEPS = [["checking", "Check"], ["waiting", "Wait until idle"], ["updating", "Update"], ["restarting", "Restart"]];
 function UpdateCard({ prefs, savePrefs }) {
@@ -2062,6 +2056,16 @@ function LiteCard() {
   const set = (v) => { setPref("lite", v ? "1" : "0"); applyLite(v); setOn(v); toast(v ? "Lightweight mode on" : "Lightweight mode off"); };
   return html`<div class="card"><div class="row"><div class="grow"><b>Lightweight mode</b><div class="mute small">For slow machines, remote desktops and long chats: turns off animations, blur and glow effects, and pages like Data Studio and Notebook load only when you open them instead of in the background. Saved in this browser only.</div></div><${Switch} on=${on} label="Lightweight mode" onChange=${set}/></div></div>`;
 }
+function MemoryCard({ prefs, savePrefs }) {
+  const [m, setM] = useState(null), [open, setOpen] = useState(false);
+  const load = () => api("memory").then(setM).catch(() => setM(null));
+  useEffect(() => { load(); }, [prefs.shared_memory]);
+  const forget = (n) => guard(async () => { if (await confirmBox({ title: "Forget this note?", text: "Claude will no longer recall “" + n.description + "” in new chats.", ok: "Forget", danger: true })) setM(await post("memory/delete", { name: n.name })); })();
+  const notes = m ? m.items.filter((x) => !x.index) : [];
+  return html`<div class="card"><div class="row"><div class="grow"><b>One memory for all chats</b><div class="mute small">Claude Code keeps notes about you and your work (preferences, decisions, where things are) and reads them in later chats. On: every chat here shares one memory folder. Off: each chat remembers only its own work. Your own <code>autoMemoryDirectory</code> setting wins over this.</div></div><${Switch} on=${prefs.shared_memory !== false} label="One memory for all chats" onChange=${(v) => savePrefs({ shared_memory: v })}/></div>
+    ${m && m.enabled && html`<div class="row small" style="margin-top:8px"><span class="grow mute">${notes.length ? notes.length + " note" + (notes.length > 1 ? "s" : "") : "No notes yet: Claude saves one when you tell it something worth keeping."}</span>${notes.length > 0 && html`<button class="btn" onClick=${() => setOpen(!open)}>${open ? "Hide" : "Show"}</button>`}</div>
+      ${open && html`<div class="memlist">${notes.map((n) => html`<div class="row small memrow" key=${n.name}><div class="grow"><b>${n.name.replace(/\.md$/, "")}</b><div class="mute">${n.description}</div></div><button class="ibtn" title="Forget" aria-label=${"Forget " + n.name} onClick=${() => forget(n)}>${Ic("trash", 14)}</button></div>`)}<div class="mute small"><code>${m.path}</code></div></div>`}`}</div>`;
+}
 function Settings({ boot, reload, prefs, savePrefs, focus }) {
   const [sec, setSec] = useState({ names: [] }), [f, setF] = useState({ name: "", value: "" }), [lg, setLg] = useState({ username: "", password: "" }), card = useRef(), userIn = useRef(), [cw, setCw] = useState(String(prefs.window || 1000000)), [fm, setFm] = useState(prefs.free_model || "");
   useEffect(() => setCw(String(prefs.window || 1000000)), [prefs.window]);
@@ -2082,6 +2086,7 @@ function Settings({ boot, reload, prefs, savePrefs, focus }) {
     <div class="card"><div class="row"><div class="grow"><b>aihub policy guard in these chats</b><div class="mute small">${prefs.policy === "off" ? "Off for testing: the guard hook is skipped for chats started here. Your terminal and the global policy are untouched." : "On: tool calls in these chats are checked like in your terminal."}</div></div><${Switch} on=${prefs.policy === "on"} label="Policy guard" onChange=${(v) => savePrefs({ policy: v ? "on" : "off" })}/></div></div>
     <div class="card"><div class="row"><div class="grow"><b>Auto-compact</b><div class="mute small">Summarise older turns near the limit. Applies to chats and Claude nodes.</div></div><${Switch} on=${prefs.autocompact} label="Auto-compact" onChange=${(v) => savePrefs({ autocompact: v })}/></div>
       ${prefs.autocompact && html`<div class="row" style="margin-top:10px"><span class="small">Limit</span><input type="range" min="40" max="95" step="5" value=${prefs.compact_pct} class="grow" onChange=${(e) => savePrefs({ compact_pct: +e.target.value })}/><b>${prefs.compact_pct}%</b></div>`}</div>
+    <${MemoryCard} prefs=${prefs} savePrefs=${savePrefs}/>
     <div class="card"><div class="row"><div class="grow"><b>Online search</b><div class="mute small">Search (<kbd>⌘K</kbd>) always answers from this machine first: chats, and a local copy of the hub's Spaces and packages. On: when the local answer is thin it asks the hub once (per query, every 2 min) and keeps the answer, and the local copy is refreshed in the background while you search. Off: the hub is never asked; <code>@hub:</code> and <code>@package:</code> show only what is already cached.</div></div><${Switch} on=${prefs.online_search !== false} label="Online search" onChange=${(v) => savePrefs({ online_search: v })}/></div></div>
     <div class="card"><div class="row"><div class="grow"><b>Free chat hands over to AIHubness</b><div class="mute small">On by default. When a free chat message needs your files, shell commands or multi-step coding, the model can hand it to AIHubness: the chat switches engine, the conversation carries over and the same message is answered there. Never in Works runs.</div></div><${Switch} on=${prefs.auto_engine !== false} label="Free chat hands over to AIHubness" onChange=${(v) => savePrefs({ auto_engine: v })}/></div>
       <div class="row" style="margin-top:10px"><div class="grow"><b>AIHubness hands over to Claude Code</b><div class="mute small">Off by default. When AIHubness tried and its tools cannot do the task (web, skills, agents, plugins), it hands it to Claude Code with what it already did. Never in Works runs.</div></div><${Switch} on=${!!prefs.auto_engine_claude} label="AIHubness hands over to Claude Code" onChange=${(v) => savePrefs({ auto_engine_claude: v })}/></div></div>
@@ -2098,9 +2103,9 @@ function Settings({ boot, reload, prefs, savePrefs, focus }) {
     <h2>Claude settings file</h2><div class="card"><div class="row"><div class="grow"><b>${cl.custom ? "Custom file" : "Default file"}</b><div class="mono small" style="overflow-wrap:anywhere">${cl.path}${cl.exists ? "" : " (not found)"}</div></div>
         <span class=${"tag " + (cl.exists ? "good" : "bad")}>${cl.exists ? "in use" : "missing"}</span></div>
       <div class="row" style="margin-top:10px"><input class="grow" placeholder="~/.claude/settings.json (default) - or the path of your own settings.json" value=${sf} onInput=${(e) => setSf(e.target.value)} onKeyDown=${(e) => e.key === "Enter" && applySf(sf)}/>
-        <button class="btn" onClick=${guard(async () => { const p = await nativePick({ ext: ".json", start: (sf || cl.path).replace(/[\\/][^\\/]*$/, ""), title: "Choose a Claude settings.json" }); if (p === null) setPick(true); else if (p) { setSf(p); applySf(p); } })}>${Ic("folder", 14)} Browse…</button><button class="btn acc" disabled=${sf.trim() === (cl.custom ? cl.path : "")} onClick=${() => applySf(sf)}>Use this file</button>${cl.custom && html`<button class="btn" onClick=${() => { setSf(""); applySf(""); }}>Use default</button>`}</div>
+        <button class="btn" type="button" onClick=${() => setPick(true)}>${Ic("folder", 14)} Browse…</button><button class="btn acc" disabled=${sf.trim() === (cl.custom ? cl.path : "")} onClick=${() => applySf(sf)}>Use this file</button>${cl.custom && html`<button class="btn" onClick=${() => { setSf(""); applySf(""); }}>Use default</button>`}</div>
       <p class="mute small" style="margin:8px 0 0">Model list, effort, environment and the key helper are read from this file, and chats and Claude nodes start with <code>--settings</code> pointing at it (merged over your normal Claude settings). Everything else (policy guard, auto-compact, themes) follows the settings on this page.</p></div>
-    ${pick && html`<${FilePicker} title="Choose a Claude settings.json" start=${cl.custom ? cl.path : cl.path} onPick=${(p) => { setPick(false); setSf(p); applySf(p); }} close=${() => setPick(false)}/>`}
+    ${pick && html`<${FilePicker} ext=".json" title="Choose a Claude settings.json" start=${sf || cl.path} onPick=${(p) => { setPick(false); setSf(p); applySf(p); }} close=${() => setPick(false)}/>`}
     <h2>Claude Code (settings.json, read only)</h2><div class="card small">Default model: <b>${cl.model || "—"}</b> · effort: <b>${cl.effort || "—"}</b> · mode: <b>${cl.mode || "—"}</b><br/>
       ${Object.entries(cl.env).map(([k, v]) => html`<div class="mono">${k} = ${v === "set" ? "•••••• (hidden)" : v}</div>`)}
       <p class="mute">Models, login and environment come from Claude's own configuration. Secret values are never read into this page.</p></div>
@@ -2235,7 +2240,7 @@ function Spotlight({ close, go, sessions, nav, hub, importLink, projects = [], d
 }
 const SORTS = [["recent", "Recent activity"], ["created", "Newest first"], ["oldest", "Oldest first"], ["name", "Name A–Z"]];
 const sortChats = (list, how) => { const l = [...list]; if (how === "created") l.sort((a, b) => (b.created || 0) - (a.created || 0)); else if (how === "oldest") l.sort((a, b) => (a.created || 0) - (b.created || 0)); else if (how === "name") l.sort((a, b) => String(a.title).localeCompare(String(b.title), undefined, { sensitivity: "base", numeric: true })); else l.sort((a, b) => (b.updated || 0) - (a.updated || 0)); return l; };
-const NAV = [["packages", "package", "Packages"], ["services", "server", "Services"], ["mcp", "plug", "MCP servers"], ["knowledge", "book", "Knowledge"], ["usage", "chart", "Usage"], ["sql", "database", "Data Studio"], ["notebook", "book", "Notebook"], ["works", "flow", "Works"]];
+const NAV = [["packages", "package", "Packages"], ["services", "server", "Services"], ["mcp", "plug", "MCP servers"], ["knowledge", "book", "Knowledge"], ["usage", "chart", "Usage"], ["sql", "database", "Data Studio"], ["s3", "cloud", "S3 Browser"], ["notebook", "book", "Notebook"], ["works", "flow", "Works"]];
 const TOOLS = ["packages", "services", "mcp", "knowledge", "usage"];     // grouped under "Tools" in the sidebar
 function App() {
   const [sw, setSw] = useState(() => +pref("sidew", "272") || 272), [sbHide, setSbHide] = useState(() => pref("sidehide", "0") === "1");
@@ -2243,7 +2248,7 @@ function App() {
   const hideSide = (v) => { setSbHide(v); setPref("sidehide", v ? "1" : "0"); };
   const narrow = () => matchMedia("(max-width:860px)").matches;
   const openSide = () => (narrow() ? setDrawer(true) : hideSide(false));          // phones: the drawer; desktop: bring a collapsed sidebar back
-  const [boot, setBoot] = useState(null), [sess, setSess] = useState({ folders: [], sessions: [] }), [route, setRoute] = useState(location.hash.slice(2) || "chat"), [msg, setMsg] = useState(""), [err, setErr] = useState("");
+  const [boot, setBoot] = useState(null), [sess, setSess] = useState({ folders: [], sessions: [] }), [route, setRoute] = useState(location.hash.slice(2) || "chat"), [err, setErr] = useState("");
   const [spotOpen, setSpotOpen] = useState(false), [sortBy, setSortBy] = useState(() => pref("chatsort", "recent")), [sortPop, setSortPop] = useState(false), [drawer, setDrawer] = useState(false);
   const [folded, setFolded] = useState(() => { try { return JSON.parse(pref("chatfold", "[]")) || []; } catch (e) { return []; } });
   const fold = (k) => setFolded((l) => { const n = l.includes(k) ? l.filter((x) => x !== k) : [...l, k]; setPref("chatfold", JSON.stringify(n)); return n; });
@@ -2255,7 +2260,6 @@ function App() {
     else if (!e.shiftKey && k === "b" && !(e.target && e.target.isContentEditable) && !narrow()) { e.preventDefault(); setSbHide((v) => { setPref("sidehide", v ? "0" : "1"); return !v; }); } };      // Cmd/Ctrl+N belongs to the browser
     addEventListener("keydown", h); return () => removeEventListener("keydown", h); }, []);      // <=860px: the sidebar is a drawer
   const [prefs, setPrefs] = useState({ policy: "off", autocompact: true, compact_pct: 80, window: 1000000 }), [slash, setSlash] = useState({ claude: [], packages: [] });
-  setToaster(setMsg);
   const [brand, setBrand] = useState({});
   useEffect(() => { api("brand").then((b) => { setBrand(b || {}); applyBrand(b); }).catch(() => {}); }, []);
   const [off, setOff] = useState([]);              // AI Suite: pages the admin turned off for this person (the suite answers 403 for them anyway)
@@ -2268,6 +2272,9 @@ function App() {
   const reloadSess = () => api("sessions").then((d) => { setSess(d); setRunning((r) => { const idle = Object.keys(r).filter((k) => r[k] && d.sessions.some((x) => x.id === k && !x.busy)); if (!idle.length) return r; const n = { ...r }; idle.forEach((k) => delete n[k]); return n; }); }).catch(() => {});                                     // chats this page is streaming right now (shown before the next sessions poll)
   const markBusy = useCallback((sid, v) => setRunning((r) => (!!r[sid] === v ? r : { ...r, [sid]: v || undefined })), []);
   const alerts = useAlerts(api);
+  const [dashes, setDashes] = useState([]);                       // dashboards chats made (sidebar > Dashboards)
+  const reloadDash = useCallback(() => api("dash").then((r) => setDashes(r.items || [])).catch(() => {}), []);
+  useEffect(() => { reloadDash(); addEventListener("aihub-dash", reloadDash); addEventListener("aihub-turn", reloadDash); return () => { removeEventListener("aihub-dash", reloadDash); removeEventListener("aihub-turn", reloadDash); }; }, []);
   useEffect(() => {   // after start, when idle, fetch the lazy pages one by one so the first visit is instant; never on lite mode or data saver
     if (liteOn() || (navigator.connection && navigator.connection.saveData)) return;
     const idle = window.requestIdleCallback || ((f) => setTimeout(f, 200)), ks = Object.keys(PAGE_MODS); let t, gone = false;
@@ -2322,20 +2329,21 @@ function App() {
       <div class="nav"><div class="srow2"><button class="srow" onClick=${() => { setDrawer(false); newChat(); }}>${Ic("plus", 17)}<span class="grow">New chat</span><kbd>${NEW_KEY}</kbd></button><button class="ibtn" title="New incognito chat (not saved)" aria-label="New incognito chat" onClick=${() => { setDrawer(false); newIncog(); }}>${Ic("incognito", 17)}</button></div><button class="srow" onClick=${() => { setDrawer(false); setSpotOpen(true); }} aria-label="Search chats and pages">${Ic("search", 17)}<span class="grow">Search</span><kbd>${MAC ? "⌘K" : "Ctrl K"}</kbd></button></div>
       <div class="nav" onClick=${(e) => { if (e.target.closest("a")) setDrawer(false); }}>
         <button class=${"srow tools" + (inTools ? " has" : "")} aria-expanded=${toolsOpen} onClick=${() => { const v = !toolsOpen; setToolsOpen(v); setPref("toolsopen", v ? "1" : "0"); }}>${Ic("sliders", 17)}<span class="grow">Tools</span><i class=${"chev" + (toolsOpen ? " o" : "")}>${Ic("right", 13)}</i></button>
-        ${toolsOpen && html`<div class="nsub">${nav.filter((n) => TOOLS.includes(n[0])).map(([k, ic, l]) => html`<a class=${page === k ? "on" : ""} href=${"#/" + k} onPointerEnter=${() => warm(k)} onFocus=${() => warm(k)}>${Ic(ic, 16)}${l}</a>`)}</div>`}
+        <${Collapse} open=${toolsOpen}><div class="nsub">${nav.filter((n) => TOOLS.includes(n[0])).map(([k, ic, l]) => html`<a class=${page === k ? "on" : ""} href=${"#/" + k} onPointerEnter=${() => warm(k)} onFocus=${() => warm(k)}>${Ic(ic, 16)}${l}</a>`)}</div><//>
         ${nav.filter((n) => !TOOLS.includes(n[0])).map(([k, ic, l]) => html`<a class=${page === k ? "on" : ""} href=${"#/" + k} onPointerEnter=${() => warm(k)} onFocus=${() => warm(k)}>${Ic(ic, 17)}${l}</a>`)}</div>
-      <div class="hist">${groups.map(([f, items]) => !!(f || items.length) && html`<h6 class="gh"><button class="gtoggle" aria-expanded=${!folded.includes(f)} title=${folded.includes(f) ? "Expand" : "Collapse"} onClick=${() => fold(f)}><span class=${"chev" + (folded.includes(f) ? " shut" : "")}>${Ic("down", 12)}</span><span class="gname" title=${(sess.folder_dirs || {})[f] ? "Working folder: " + sess.folder_dirs[f] : ""}>${f || "Chats"}</span>${(sess.folder_dirs || {})[f] ? Ic("folder", 12) : ""}<span class="cnt">${items.length}</span></button>
+      <div class="hist">${dashes.length > 0 && html`<div class="hgroup" key="_dash"><h6 class="gh"><button class="gtoggle" aria-expanded=${!folded.includes("\u0001dash")} title=${folded.includes("\u0001dash") ? "Expand" : "Collapse"} onClick=${() => fold("\u0001dash")}><span class=${"chev" + (folded.includes("\u0001dash") ? " shut" : "")}>${Ic("down", 12)}</span><span class="gname">Dashboards</span></button></h6>
+        <${Collapse} open=${!folded.includes("\u0001dash")}><div class="hitems">${dashes.map((d) => html`<div key=${d.id} class=${"item" + (page === "dash" && arg === d.id ? " on" : "")}><button class="rowmain" onClick=${() => go("dash/" + d.id)} aria-current=${page === "dash" && arg === d.id ? "page" : undefined} title=${d.description || d.title}>${Ic("chart", 15)}<span class="t">${d.title}</span></button></div>`)}</div><//></div>`}${groups.map(([f, items]) => !!(f || items.length) && html`<div class="hgroup" key=${f || "_"}><h6 class="gh"><button class="gtoggle" aria-expanded=${!folded.includes(f)} title=${folded.includes(f) ? "Expand" : "Collapse"} onClick=${() => fold(f)}><span class=${"chev" + (folded.includes(f) ? " shut" : "")}>${Ic("down", 12)}</span><span class="gname" title=${(sess.folder_dirs || {})[f] ? "Working folder: " + sess.folder_dirs[f] : ""}>${f || "Chats"}</span>${(sess.folder_dirs || {})[f] ? Ic("folder", 12) : ""}<span class="cnt">${items.length}</span></button>
           <span class="hbtns">${!f && html`<button class="ibtn gnew" style="width:28px;height:28px" title="New chat" aria-label="New chat" onClick=${() => { setDrawer(false); newChat(); }}>${Ic("plus", 17)}</button><${Pop} open=${sortPop} setOpen=${setSortPop} up=${false} align="right" button=${html`<button class="ibtn" style="width:28px;height:28px" title=${"Sort: " + (SORTS.find((x) => x[0] === sortBy) || SORTS[0])[1]} aria-label="Sort chats" onClick=${() => setSortPop(!sortPop)}>${Ic("filter", 16)}</button>`}><h5>Sort by</h5>${SORTS.map(([k, l]) => html`<button class=${"opt" + (k === sortBy ? " on" : "")} onClick=${() => chooseSort(k)}><span class="grow"><b>${l}</b></span><span class="ck">${Ic("check", 15)}</span></button>`)}<//>`}
           ${f && html`<button class="ibtn" style="width:28px;height:28px" title="New chat in this project" aria-label=${"New chat in " + f} onClick=${() => newChat(f)}>${Ic("plus", 17)}</button><button class="ibtn" style="width:28px;height:28px" title="Delete project" aria-label=${"Delete project " + f} onClick=${() => delProject(f)}>${Ic("trash", 17)}</button>`}</span></h6>
-        ${!folded.includes(f) && items.map((s) => html`<div class=${"item" + (arg === s.id ? " on" : "")}><button class="rowmain" onClick=${() => go("chat/" + s.id)} aria-current=${arg === s.id ? "page" : undefined}>${s.busy || running[s.id] ? html`<span class="runDot" role="img" title="Answering…" aria-label="Answering"></span>` : Ic("chat", 15)}<span class="t">${s.title}</span></button>
-          <span class="acts"><button class="x" title="Rename" aria-label=${"Rename " + s.title} onClick=${() => rename(s)}>${Ic("edit", 18)}</button><button class="x" title="Move to project" aria-label=${"Move " + s.title + " to a project"} onClick=${() => move(s)}>${Ic("folder", 18)}</button><button class="x" title="Delete" aria-label=${"Delete " + s.title} onClick=${() => delChat(s)}>${Ic("trash", 18)}</button></span></div>`)}`)}
+        <${Collapse} open=${!folded.includes(f)}><div class="hitems">${items.map((s) => html`<div key=${s.id} class=${"item" + (arg === s.id ? " on" : "")}><button class="rowmain" onClick=${() => go("chat/" + s.id)} aria-current=${arg === s.id ? "page" : undefined}>${s.busy || running[s.id] ? html`<span class="runDot" role="img" title="Answering…" aria-label="Answering"></span>` : Ic("chat", 15)}<span class="t">${s.title}</span></button>
+          <span class="acts"><button class="x" title="Rename" aria-label=${"Rename " + s.title} onClick=${() => rename(s)}>${Ic("edit", 18)}</button><button class="x" title="Move to project" aria-label=${"Move " + s.title + " to a project"} onClick=${() => move(s)}>${Ic("folder", 18)}</button><button class="x" title="Delete" aria-label=${"Delete " + s.title} onClick=${() => delChat(s)}>${Ic("trash", 18)}</button></span></div>`)}</div><//></div>`)}
         <h6><span></span><button class="linkbtn" onClick=${newFolder}>${Ic("folder", 14)} New project</button></h6></div>
       <div class="acct item" role="button" tabindex="0" aria-label="Account and settings" onClick=${() => go(c.signed_in ? "settings" : "settings/login")} onKeyDown=${(ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); go(c.signed_in ? "settings" : "settings/login"); } }}><div class="av">${(c.username || "?")[0].toUpperCase()}</div><div class="grow"><b>${c.signed_in ? c.username : "Sign in"}</b><div class="mute small">${c.hub_configured ? c.hub.replace(/^https?:\/\//, "") : "local only"}</div></div>${Ic("sliders", 16)}</div>
     </aside>${imp && html`<${ImportLazy} get=${api} post=${post} close=${() => setImp(false)} extra=${impExtra} done=${async (n) => { setImp(false); await reloadSess(); go("chat/" + n.id); }}/>`}${spotOpen && html`<${Spotlight} close=${() => setSpotOpen(false)} go=${go} sessions=${sortChats(sess.sessions, "recent")} nav=${nav} hub=${boot.context.hub_configured ? boot.context.hub : ""} importLink=${importLink} projects=${sess.folders} dirs=${sess.folder_dirs || {}} newChat=${newChat} newChatIn=${newChatIn}/>`}
-    <main class="main">${!(page === "chat" && arg) && html`<button class="ibtn burger fab" title="Chats and pages" aria-label="Chats and pages" onClick=${openSide}>${Ic("menu", 18)}</button>`}<${HubNote} text=${brand.announcement}/><${AlertBar} alerts=${alerts}/>${page === "chat" && arg ? html`<${Chat} key=${arg} id=${arg} onBusy=${markBusy} onImport=${() => setImp(true)} onMenu=${openSide} onIncog=${markIncog} boot=${boot} refresh=${reloadSess} newChat=${() => newChat()} prefs=${prefs} savePrefs=${savePrefs} slash=${slash}/>`
+    <main class="main">${!(page === "chat" && arg) && html`<button class="ibtn burger fab" title="Chats and pages" aria-label="Chats and pages" onClick=${openSide}>${Ic("menu", 18)}</button>`}<${HubNote} text=${brand.announcement}/><${AlertBar} alerts=${alerts}/>${page === "chat" && arg ? html`<${Chat} key=${arg} id=${arg} onBusy=${markBusy} onImport=${() => setImp(true)} onMenu=${openSide} onIncog=${markIncog} onSpot=${() => setSpotOpen(true)} boot=${boot} refresh=${reloadSess} newChat=${() => newChat()} prefs=${prefs} savePrefs=${savePrefs} slash=${slash}/>`
       : page === "packages" ? html`<${Packages} key=${route} focus=${route.startsWith("packages/find/") ? decodeURIComponent(route.slice(14)) : ""}/>` : page === "services" ? html`<${Services}/>` : page === "mcp" ? html`<${Mcp}/>`
-      : page === "works" ? html`<${Works} boot=${boot} openId=${arg} chatWith=${chatWith}/>` : page === "knowledge" ? html`<${Knowledge} key=${route} focus=${arg}/>` : page === "notebook" ? html`<${JupyterPage} key="notebook" api=${api} post=${post} boot=${boot} arg=${arg}/>` : page === "sql" ? html`<${SqlStudioPage} key="sql" api=${api} post=${post} arg=${arg}/>` : page === "usage" ? html`<${UsagePage} api=${api} prefs=${prefs} savePrefs=${savePrefs}/>` : page === "settings" || page === "vault" ? html`<${Settings} boot=${boot} reload=${reloadBoot} prefs=${prefs} savePrefs=${savePrefs} focus=${arg}/>`
+      : page === "works" ? html`<${Works} boot=${boot} openId=${arg} chatWith=${chatWith}/>` : page === "knowledge" ? html`<${Knowledge} key=${route} focus=${arg}/>` : page === "notebook" ? html`<${JupyterPage} key="notebook" api=${api} post=${post} boot=${boot} arg=${arg}/>` : page === "sql" ? html`<${SqlStudioPage} key="sql" api=${api} post=${post} arg=${arg}/>` : page === "s3" ? html`<${S3StudioPage} key="s3" api=${api} post=${post} arg=${arg}/>` : page === "dash" && arg ? html`<${DashPage} key=${arg} api=${api} post=${post} id=${arg} reload=${reloadDash}/>` : page === "usage" ? html`<${UsagePage} api=${api} prefs=${prefs} savePrefs=${savePrefs}/>` : page === "settings" || page === "vault" ? html`<${Settings} boot=${boot} reload=${reloadBoot} prefs=${prefs} savePrefs=${savePrefs} focus=${arg}/>`
       : html`<div class="hello"><div><span class="herologo">${Logo(44)}</span><h1>${hubName}</h1><p>Chat with Claude Code, manage packages, services, MCP servers and logins.</p><button class="btn acc" onClick=${() => newChat()}>${Ic("plus", 14)} New chat</button></div></div>`}</main>
-    ${html`<div class="toast-live" role="status" aria-live="polite">${msg && html`<div class="toast">${msg}</div>`}</div>`}<${AskHost}/></div>`;
+    <${ToastHost}/><${AskHost}/></div>`;
 }
 render(html`<${App}/>`, document.getElementById("app"));

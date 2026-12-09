@@ -628,13 +628,13 @@ class UsageAndSpaces(unittest.TestCase):
         rows = [{"k": "user", "text": "q%d" % i} if i % 2 == 0 else {"k": "msg", "blocks": [{"type": "text", "text": "a%d" % i}]} for i in range(10)]
         get = lambda cid: {"id": cid, "title": "Sales"} if cid in ("aaaa1111", "bbbb2222") else None
         with mock.patch.object(server.store, "get_session", side_effect=get), mock.patch.object(server.store, "history", return_value=rows):
-            more, tools = server.mentions({"id": "bbbb2222"}, "see @chat:aaaa1111:3 and @chat:bbbb2222 @chat:cccc3333 with @tool:git-mcp")
+            more, tools, _ = server.mentions({"id": "bbbb2222"}, "see @chat:aaaa1111:3 and @chat:bbbb2222 @chat:cccc3333 with @tool:git-mcp")
         self.assertIn('chat "Sales" (@chat:aaaa1111, last 3 messages)', more)
         self.assertIn("User: q8", more)
         self.assertNotIn("q6", more)                                       # limit: only the last 3 messages
         self.assertEqual(more.count("[History of the chat"), 1)            # itself and unknown chats skipped
         self.assertEqual(tools, ["git-mcp"])
-        self.assertEqual(server.mentions({"id": "x"}, "plain text"), ("", []))
+        self.assertEqual(server.mentions({"id": "x"}, "plain text"), ("", [], ""))
 
     def test_work_chats_never_ask(self):
         from aihubui import freechat

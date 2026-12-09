@@ -98,10 +98,10 @@ class Hint(Base):
         orig = chat.Feed.answered
         wrote = []
 
-        def answered(self):                                               # the hint lands just before the first answer's result is handled
+        def answered(self, keep=False):                                   # the hint lands just before the first answer's result is handled
             if not wrote:
                 wrote.append(self.write("one more thing", hint=True))
-            orig(self)
+            return orig(self, keep)
         chat.Feed.answered = answered
         self.addCleanup(setattr, chat.Feed, "answered", orig)
         chat.start(s, "first task", "", "", "auto")

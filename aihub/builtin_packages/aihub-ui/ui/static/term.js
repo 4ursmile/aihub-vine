@@ -48,11 +48,22 @@ export function wireTerm(t, host, { send, kind = "local", complete, suggest, not
   const gEl = document.createElement("span"); gEl.className = "tg-ghost"; layer.appendChild(gEl);
   const lEl = document.createElement("div"); lEl.className = "tg-list"; lEl.setAttribute("role", "listbox"); layer.appendChild(lEl);
   let typed = "", typedAt = 0, gh = null, list = null, upT = 0, aiT = 0, gen = 0, cT = 0, cgen = 0;
+  // shell history fallback: interactive shells (zsh/bash/fish/pwsh) handle Up/Down natively; dumb shells (/bin/sh, dash) echo ^[[A, so we detect that once and take over Up/Down cleanly
+  const sessHist = [];
+  const INTERACTIVE_CMD = /^(bash|zsh|fish|ksh|tcsh|csh|python\d*|ipython|node|ruby|irb|vim?|nvim|nano|emacs|less|more|man|top|htop|btop|ssh|tmux|screen|claude|psql|mysql|sqlite3|redis-cli|mongosh|fzf)\b/;
+  let dumb = false, hIdx = -1, hDraft = "", hCur = "", hList = null, arrowT = 0;
+  const resetHistNav = () => { hIdx = -1; hDraft = ""; hCur = ""; hList = null; };
+  const allHist = () => {
+    const out = [...sessHist], seen = new Set(out);
+    for (const x of hist.get(kind)) if (!seen.has(x)) { seen.add(x); out.push(x); }
+    return out;
+  };
+  const curLineText = () => { const b = t.buffer.active, l = b.getLine(b.baseY + b.cursorY); return l ? l.translateToString(true) : ""; };
   const inputNow = () => {
     const b = t.buffer.active; if (b.viewportY !== b.baseY) return null;
     let y = b.baseY + b.cursorY, line = b.getLine(y); if (!line) return null;
     const full = line.translateToString(true); if (full.length > b.cursorX) return null;          // text after the cursor: not at the end of the line
-    let left = full.slice(0, b.cursorX);
+    let left = line.translateToString(false).slice(0, b.cursorX);
     while (line && line.isWrapped && y > 0) { y--; line = b.getLine(y); if (line) left = line.translateToString(false) + left; }
     if (typed && left.endsWith(typed)) return typed;
     const m = PROMPT.exec(left); return m ? m[1] : null;
@@ -85,7 +96,7 @@ export function wireTerm(t, host, { send, kind = "local", complete, suggest, not
     if (input == null || Date.now() - typedAt > 4000 || input.trim().length < 2) { hideGhost(); clearTimeout(aiT); return; }
     if (gh && !gh.replace && input.length > gh.input.length && (gh.input + gh.text).startsWith(input)) { showGhost((gh.input + gh.text).slice(input.length), input, false); return; }
     if (input.startsWith("# ")) { if (!gh || gh.input !== input) { hideGhost(); askAi(input); } return; }
-    const h = hist.get(kind).find((x) => x.startsWith(input) && x !== input);
+    const h = allHist().find((x) => x.startsWith(input) && x !== input);
     if (h) { clearTimeout(aiT); clearTimeout(cT); showGhost(h.slice(input.length), input, false); return; }
     hideGhost();
     if (complete && /\S$/.test(input)) askComp(input); else askAi(input);
@@ -102,28 +113,92 @@ export function wireTerm(t, host, { send, kind = "local", complete, suggest, not
   };
   const later = () => { clearTimeout(upT); upT = setTimeout(update, 35); };
   const curMove = t.onCursorMove(later);
-  const put = (text, input, replace) => { hideGhost(); hideList(); typedAt = Date.now(); if (replace) send("\x15" + text); else send(text); typed = replace ? text : input + text; t.focus(); };
-  const openList = async () => {
-    const input = inputNow(); if (input == null) return note("Put the cursor at the end of the command line");
-    const word = (/[^\s|;&<>()'"`]*$/.exec(input) || [""])[0], items = [];
-    for (const x of hist.get(kind)) if (x.startsWith(input) && x !== input && items.length < 6) items.push({ t: x, d: "history", rest: x.slice(input.length) });
-    if (complete) { try { const r = await complete(input, input.length); for (const m of (r.matches || []).slice(0, 10)) if (!items.some((x) => x.rest === m.t.slice(word.length))) items.push({ t: m.t, d: m.k === "function" ? "command" : m.k === "folder" || m.k === "file" ? m.k : "", rest: m.t.slice(input.length - r.start) }); } catch (e) { /* no completer */ } }
-    if (!items.length) return note(input ? "No match" : "Type the start of a command first");
-    hideGhost(); list = { items, sel: 0, input }; drawList();
+  const replaceInput = (curLen, next) => {
+    hideGhost(); hideList();
+    if (curLen > 0) send("\x7f".repeat(curLen));
+    if (next) send(next);
+    typed = next; hCur = next; typedAt = Date.now();
+  };
+  const stepHist = (dir) => {
+    if (hIdx < 0) {
+      if (dir < 0) return false;
+      const cur = inputNow(); if (cur == null) return false;
+      const pool = allHist(); if (!pool.length) return true;
+      hDraft = cur; hCur = cur;
+      const pref = cur.trim() ? pool.filter((x) => x.startsWith(cur) && x !== cur) : [];
+      hList = pref.length ? pref : pool;
+      hIdx = 0;
+      replaceInput(hCur.length, hList[0]);
+      return true;
+    }
+    const nxt = hIdx + dir;
+    if (nxt < 0) { hIdx = -1; const d = hDraft; hDraft = ""; hList = null; replaceInput(hCur.length, d); return true; }
+    if (nxt >= hList.length) return true;
+    hIdx = nxt;
+    replaceInput(hCur.length, hList[hIdx]);
+    return true;
+  };
+  const put = (text, input, replace) => {
+    hideGhost(); hideList(); resetHistNav(); typedAt = Date.now();
+    if (replace) { if (dumb) { if (input.length) send("\x7f".repeat(input.length)); send(text); } else send("\x15" + text); }
+    else send(text);
+    typed = replace ? text : input + text; t.focus();
+  };
+  const openList = async (histOnly = false) => {
+    const rawIn = inputNow();
+    if (rawIn == null && !histOnly) return note("Put the cursor at the end of the command line");
+    const input = rawIn ?? "", word = (/[^\s|;&<>()'"`]*$/.exec(input) || [""])[0], items = [], pool = allHist();
+    const maxH = histOnly || !input ? 25 : 8;
+    for (const x of pool) {
+      if (items.length >= maxH) break;
+      if (!input || (x.startsWith(input) && x !== input)) items.push({ t: x, d: "history", rest: input ? x.slice(input.length) : x, replace: false });
+    }
+    if (!histOnly && complete && input) {
+      try { const r = await complete(input, input.length); for (const m of (r.matches || []).slice(0, 10)) if (!items.some((x) => x.rest === m.t.slice(word.length))) items.push({ t: m.t, d: m.k === "function" ? "command" : m.k === "folder" || m.k === "file" ? m.k : "", rest: m.t.slice(input.length - r.start), replace: false }); } catch (e) { /* no completer */ }
+    }
+    if (!items.length) return note(input ? "No match" : "No command history yet");
+    hideGhost(); list = { items, sel: 0, input }; drawList(); t.focus();
   };
   const drawList = () => {
     const b = t.buffer.active; lEl.textContent = "";
-    list.items.forEach((it, i) => { const r = document.createElement("div"); r.className = "tg-opt" + (i === list.sel ? " on" : ""); r.setAttribute("role", "option"); const a = document.createElement("span"); a.textContent = it.t; r.append(a); if (it.d) { const d = document.createElement("small"); d.textContent = it.d; r.append(d); } r.onmousedown = (e) => { e.preventDefault(); put(it.rest, list.input, false); }; lEl.append(r); });
+    let onEl = null;
+    list.items.forEach((it, i) => { const r = document.createElement("div"); r.className = "tg-opt" + (i === list.sel ? " on" : ""); r.setAttribute("role", "option"); if (i === list.sel) onEl = r; const a = document.createElement("span"); a.textContent = it.t; r.append(a); if (it.d) { const d = document.createElement("small"); d.textContent = it.d; r.append(d); } r.onmousedown = (e) => { e.preventDefault(); put(it.rest, list.input, !!it.replace); }; lEl.append(r); });
     place(lEl, Math.max(0, b.cursorX - list.input.length), b.cursorY + 1); lEl.style.display = "block"; lEl.style.font = ""; lEl.style.maxWidth = "";
     const c = cell(); if (c && b.cursorY > t.rows / 2) { lEl.style.top = ""; lEl.style.bottom = host.clientHeight - (c.y + b.cursorY * c.h) + "px"; } else lEl.style.bottom = "";
+    if (onEl) onEl.scrollIntoView({ block: "nearest" });
   };
   const key = (e) => {                                                       // false = swallowed, undefined = not ours
     const plain = !e.ctrlKey && !e.metaKey && !e.altKey;
     if (list) {
       if ((e.key === "ArrowDown" || e.key === "ArrowUp") && plain) { list.sel = (list.sel + (e.key === "ArrowDown" ? 1 : list.items.length - 1)) % list.items.length; drawList(); e.preventDefault(); return false; }
-      if ((e.key === "Enter" || e.key === "Tab") && plain) { const it = list.items[list.sel]; put(it.rest, list.input, false); e.preventDefault(); return false; }
+      if ((e.key === "Enter" || e.key === "Tab") && plain) { const it = list.items[list.sel]; put(it.rest, list.input, !!it.replace); e.preventDefault(); return false; }
       if (e.key === "Escape") { hideList(); e.preventDefault(); return false; }
       hideList();
+    }
+    if ((e.key === "ArrowUp" || e.key === "ArrowDown") && plain && !e.shiftKey && t.buffer.active.type === "normal") {
+      if (dumb && (hIdx >= 0 || inputNow() != null)) {
+        if (stepHist(e.key === "ArrowUp" ? 1 : -1)) { e.preventDefault(); return false; }
+      } else if (!dumb && e.key === "ArrowUp") {
+        const before = curLineText(), curBefore = inputNow(), typedBefore = typed;
+        clearTimeout(arrowT);
+        arrowT = setTimeout(() => {
+          if (dumb || t.buffer.active.type !== "normal") return;
+          const after = curLineText(), m = /(?:\^\[\[A|\^\[OA)+$/.exec(after);
+          if (after !== before && m) {
+            dumb = true;
+            send("\x7f".repeat((m[0].length / 4) * 3));                       // erase literal ^[[A echoed by /bin/sh / dash
+            const pool = allHist();
+            if (pool.length) {
+              const cur = curBefore ?? typedBefore;
+              hDraft = cur; hCur = cur;
+              const pref = cur.trim() ? pool.filter((x) => x.startsWith(cur) && x !== cur) : [];
+              hList = pref.length ? pref : pool;
+              hIdx = 0;
+              replaceInput(cur.length, hList[0]);
+            }
+          }
+        }, 110);
+      }
     }
     if (gh && e.key === "ArrowRight" && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       e.preventDefault();
@@ -131,7 +206,7 @@ export function wireTerm(t, host, { send, kind = "local", complete, suggest, not
       const w = e.altKey ? (/^\s*\S+/.exec(gh.text) || [gh.text])[0] : gh.text; put(w, gh.input, false); return false;
     }
     if (gh && e.key === "Escape") { hideGhost(); clearTimeout(aiT); return true; }
-    if (e.ctrlKey && (e.key === " " || e.code === "Space")) { e.preventDefault(); openList(); return false; }
+    if (e.ctrlKey && (e.key === " " || e.code === "Space")) { e.preventDefault(); openList(false); return false; }
     if (e.altKey && (e.key === "\\" || e.code === "Backslash")) { const i = inputNow(); if (i != null) { typedAt = Date.now(); askAi(i, true); } e.preventDefault(); return false; }
     return undefined;
   };
@@ -148,14 +223,23 @@ export function wireTerm(t, host, { send, kind = "local", complete, suggest, not
   });
   const onData = (d) => {                                                    // what the user typed: keeps the line, the history and the timing
     typedAt = Date.now();
-    if (d === "\r") { const c = (inputNow() ?? typed).trim(); if (c && !c.startsWith("# ")) hist.add(kind, c); typed = ""; hideGhost(); hideList(); clearTimeout(aiT); return; }
-    if (d === "\x7f" || d === "\b") typed = typed.slice(0, -1);
-    else if (d === "\x03" || d === "\x15") { typed = ""; hideGhost(); }
-    else if (d.startsWith("\x1b") || d === "\t") typed = "";
-    else if (!/[\x00-\x1f]/.test(d)) typed += d;
+    if (d === "\r") {
+      const c = (inputNow() ?? typed).trim();
+      if (c && !c.startsWith("# ")) {
+        hist.add(kind, c);
+        const idx = sessHist.indexOf(c); if (idx >= 0) sessHist.splice(idx, 1);
+        sessHist.unshift(c); if (sessHist.length > 200) sessHist.length = 200;
+        if (INTERACTIVE_CMD.test(c)) dumb = false;                           // inner interactive shell/app gets native arrow keys
+      }
+      typed = ""; resetHistNav(); hideGhost(); hideList(); clearTimeout(aiT); return;
+    }
+    if (d === "\x7f" || d === "\b") { typed = typed.slice(0, -1); resetHistNav(); }
+    else if (d === "\x03" || d === "\x15") { typed = ""; resetHistNav(); hideGhost(); }
+    else if (d.startsWith("\x1b") || d === "\t") { typed = ""; resetHistNav(); }
+    else if (!/[\x00-\x1f]/.test(d)) { typed += d; resetHistNav(); }
     later();
   };
-  return { onData, copy: copySel, paste: readPaste, dispose: () => { clearTimeout(upT); clearTimeout(aiT); clearTimeout(cT); curMove.dispose(); layer.remove(); host.removeEventListener("paste", onPaste, true); host.removeEventListener("contextmenu", onCtx); } };
+  return { onData, copy: copySel, paste: readPaste, history: () => openList(true), dispose: () => { clearTimeout(upT); clearTimeout(aiT); clearTimeout(cT); clearTimeout(arrowT); curMove.dispose(); layer.remove(); host.removeEventListener("paste", onPaste, true); host.removeEventListener("contextmenu", onCtx); } };
 }
 
 // Runs the install in a terminal inside `host`. Calls onExit(code, services). Returns {stop}.
@@ -174,15 +258,17 @@ export async function runInstall(host, body, { post, api }, onExit) {
     for (let i = 0; i < data.length; i += 4000) { const part = data.slice(i, i + 4000); q = q.then(() => post("term/write", { id, data: part })).catch(() => {}); }
   };
   // a shell gets the assist (history, completer for commands on this machine's PATH, AI); an install only the clipboard keys
-  const W = wireTerm(t, host, { send, kind: body.shell ? "local" : "install", note: (m) => note(m),
-    complete: body.shell ? (line, at) => post("code/complete", { code: line, pos: at, lang: "sh", term: id }) : null,
-    suggest: body.shell ? (prefix) => post("jupyter/ai/suggest", { prefix, suffix: "", lang: "bash", cells: [] }).then((x) => x.text || "") : null });
+  const isShell = !!(body.shell || body.attach);
+  const W = wireTerm(t, host, { send, kind: isShell ? "local" : "install", note: (m) => note(m),
+    complete: isShell ? (line, at) => post("code/complete", { code: line, pos: at, lang: "sh", term: id }) : null,
+    suggest: isShell ? (prefix) => post("jupyter/ai/suggest", { prefix, suffix: "", lang: "bash", cells: [] }).then((x) => x.text || "") : null });
   t.onData((d) => { W.onData(d); send(d); });
   // Small toolbar floating in the corner.
   const bar = document.createElement("div"); bar.className = "termtools";
   const msg = document.createElement("span"); let mt;
   function note(s) { msg.textContent = s; clearTimeout(mt); mt = setTimeout(() => { msg.textContent = ""; }, 4000); }
   const btn = (label, tip, fn) => { const b = document.createElement("button"); b.type = "button"; b.textContent = label; b.title = tip; b.onmousedown = (e) => e.preventDefault(); b.onclick = fn; bar.appendChild(b); };
+  if (isShell) btn("History", "Browse command history (↑↓ or Ctrl+Space)", W.history);
   btn("Paste", "Paste from the clipboard (Ctrl+V)", W.paste);
   btn("Copy", "Copy the selection (Ctrl+Shift+C)", () => { if (W.copy()) note("Copied"); else note("Select text first"); });
   btn("Clear", "Clear the screen", () => { t.clear(); t.focus(); });
@@ -210,8 +296,16 @@ async function plainRun(host, body, { post, api }, onExit) {
   pre.style.cssText = "margin:0;padding:10px;max-height:300px;overflow:auto;white-space:pre-wrap;background:#1c1c1e;color:#e5e5ea;font:12.5px ui-monospace,Menlo,Consolas,monospace;border-radius:8px 8px 0 0";
   row.style.cssText = "display:flex"; inp.placeholder = "Type an answer and press Enter"; inp.style.cssText = "flex:1;font:12.5px ui-monospace,Menlo,monospace;padding:6px 10px;border-radius:0 0 8px 8px";
   row.appendChild(inp); host.append(pre, row);
-  const r = await post("term/start", body), id = r.id; let pos = 0, dead = false;
-  row.onsubmit = (e) => { e.preventDefault(); post("term/write", { id, data: inp.value + "\r" }).catch(() => {}); inp.value = ""; };
+  const r = await post("term/start", body), id = r.id; let pos = 0, dead = false, hi = -1, draft = "";
+  const kind = body.shell ? "local" : "install";
+  inp.onkeydown = (e) => {
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    const h = hist.get(kind); if (!h.length) return;
+    e.preventDefault();
+    if (e.key === "ArrowUp") { if (hi < 0) draft = inp.value; hi = Math.min(h.length - 1, hi + 1); inp.value = h[hi]; }
+    else if (hi >= 0) { hi--; inp.value = hi < 0 ? draft : h[hi]; }
+  };
+  row.onsubmit = (e) => { e.preventDefault(); const v = inp.value; if (v.trim()) hist.add(kind, v.trim()); hi = -1; draft = ""; post("term/write", { id, data: v + "\r" }).catch(() => {}); inp.value = ""; };
   const dec = new TextDecoder();
   (async () => {
     let code = null;

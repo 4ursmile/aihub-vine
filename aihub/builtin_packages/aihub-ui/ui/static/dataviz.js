@@ -484,27 +484,37 @@ function Stats({ rows, truncated, prof, onChart }) {
 }
 
 // ---------- the view
-export function DataView({ res, table, spec, onSpec, note, extra }) {
+export function DataView({ res, getRes, table, spec, onSpec, note, extra }) {
   const [own, setOwn] = useState(null), [menu, setMenu] = useState(false);
   const cur = spec && typeof spec === "object" ? spec : own || { view: "table", charts: [] };
-  const rows = useMemo(() => res.rows || [], [res]), prof = useMemo(() => profile(res.columns || [], rows), [res]);
   const view = cur.view === "chart" || cur.view === "stats" ? cur.view : "table";
+  const needData = view !== "table";
+  const data = useMemo(() => (res || (needData && getRes ? getRes() : null)), [res, getRes, needData]);
+  const rows = useMemo(() => (data && data.rows) || [], [data]);
+  const prof = useMemo(() => (needData && data ? profile(data.columns || [], rows) : []), [needData, data, rows]);
   const charts = (Array.isArray(cur.charts) ? cur.charts : []).filter((c) => c && TYPES[c.type]);
   const set = (s) => { const n = { ...cur, ...s }; setOwn(n); if (onSpec) onSpec(n); };
   const setCharts = (cs) => set({ charts: cs, view: "chart" });
-  const go = (v) => set({ view: v, charts: v === "chart" && !charts.length ? suggest(prof, 2) : charts });
+  const go = (v) => {
+    if (v === "chart" && !charts.length) {
+      const d = data || (getRes && getRes());
+      const p = d ? (prof.length ? prof : profile(d.columns || [], d.rows || [])) : [];
+      set({ view: v, charts: suggest(p, 2) });
+    } else set({ view: v, charts });
+  };
   const add = (c) => setCharts([...charts, { id: uid(), ...c }]);
   const addType = (t) => { setMenu(false); const s = suggest(prof, 8).find((x) => x.type === t) || { type: t, ...(t === "hist" || t === "box" ? {} : { x: (prof.find((p) => p.kind !== "num") || prof[0] || {}).name }), y: prof.filter((p) => p.kind === "num" && !p.idlike).slice(0, 1).map((p) => p.name) }; add({ ...s, type: t }); };
   const more = () => { const have = new Set(charts.map((c) => c.type + c.x + (c.y || []).join())); const s = suggest(prof, 8).filter((c) => !have.has(c.type + c.x + (c.y || []).join())); if (!s.length) return toast("No more suggestions: add one by type"); setCharts([...charts, ...s.slice(0, 4)]); };
+  const noteTxt = typeof note === "function" ? note(data) : note;
   return html`<div class="dv">
     <div class="dv-bar"><${Seg} small=${true} value=${view} onChange=${go} items=${[{ id: "table", label: "Table", icon: "table" }, { id: "chart", label: "Charts" + (charts.length ? " " + charts.length : ""), icon: "chart" }, { id: "stats", label: "Stats", icon: "gauge" }]}/>
       ${view === "chart" && html`<${Pop} open=${menu} setOpen=${setMenu} up=${false} width=${230} button=${html`<button class="btn sm" onClick=${() => setMenu(!menu)}>${Ic("plus", 12)} Chart ${Ic("down", 11)}</button>`}>
           <div class="optlist dv-menu">${Object.entries(TYPES).map(([k, t]) => html`<button class="opt" onClick=${() => addType(k)}><span class="grow"><b>${t.label}</b></span></button>`)}</div><//>
         <button class="btn sm" title="Add the charts that fit these columns best" onClick=${more}>${Ic("sparkles", 12)} Suggest</button>
         ${charts.length > 0 && html`<button class="btn sm" onClick=${() => setCharts([])}>Clear</button>`}`}
-      <span class="grow"></span>${(view !== "table" || note) && html`<span class="mute small">${view !== "table" ? rows.length.toLocaleString() + " rows" + (res.truncated ? " (limited)" : "") : ""}${note ? (view !== "table" ? " · " : "") + note : ""}</span>`}${extra || ""}</div>
+      <span class="grow"></span>${(view !== "table" || noteTxt) && html`<span class="mute small">${view !== "table" ? rows.length.toLocaleString() + " rows" + (data && data.truncated ? " (limited)" : "") : ""}${noteTxt ? (view !== "table" ? " · " : "") + noteTxt : ""}</span>`}${extra || ""}</div>
     <div class=${"dv-body dv-" + view}>${view === "table" ? table
-      : view === "stats" ? html`<${Stats} rows=${rows} truncated=${res.truncated} prof=${prof} onChart=${(c) => setCharts([...charts, c])}/>`
+      : view === "stats" ? html`<${Stats} rows=${rows} truncated=${data && data.truncated} prof=${prof} onChart=${(c) => setCharts([...charts, c])}/>`
       : charts.length ? html`<div class="dv-charts">${charts.map((c, i) => html`<${ChartCard} key=${c.id || i} c=${c} prof=${prof} rows=${rows}
             set=${(p) => setCharts(charts.map((x, j) => (j === i ? { ...x, ...p } : x)))} remove=${() => setCharts(charts.filter((_, j) => j !== i))} dup=${() => setCharts([...charts.slice(0, i + 1), { ...c, id: uid() }, ...charts.slice(i + 1)])}/>`)}</div>`
       : html`<div class="dv-host dv-empty">${Ic("chart", 22)}<span>No chart yet: press Suggest or add one by type.</span></div>`}</div></div>`;
@@ -513,8 +523,9 @@ export function DataView({ res, table, spec, onSpec, note, extra }) {
 // ---------- DataFrames printed by a notebook cell -> {columns, rows, partial}
 const CELL_NULL = new Set(["NaN", "nan", "None", "NaT", "<NA>", "null"]);
 const cellVal = (s) => (CELL_NULL.has(s) ? null : s);
+export const isDataFrameHtml = (h) => !!h && h.indexOf("dataframe") >= 0 && /<table[^>]*class=["'][^"']*dataframe/i.test(h);
 export function frameFromHtml(h) {
-  if (!h || !/<table[^>]*class=["'][^"']*dataframe/i.test(h)) return null;
+  if (!isDataFrameHtml(h)) return null;
   const doc = new DOMParser().parseFromString(h, "text/html"), t = doc.querySelector("table.dataframe");
   if (!t) return null;
   const carry = [];                                              // a MultiIndex label spans rows (rowspan): repeat it in the rows below

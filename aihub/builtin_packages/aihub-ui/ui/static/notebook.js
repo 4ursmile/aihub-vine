@@ -6,10 +6,11 @@ import { html, useState, useEffect, useRef, useMemo } from "./vendor/preact-htm.
 import DOMPurify from "./vendor/purify.js";
 import { Ic } from "./icons.js";
 import { toast, guard, ask, confirmBox } from "./ui.js";
-import { Md } from "./blocks.js";
+import { Md, FastMd } from "./blocks.js";
 import { useHl, colorize, isMac } from "./code.js";
 
 const MAX_OUT = 200000;                                                  // chars of one text output shown (the file keeps all of it)
+const SOFT_OUT = 24000;                                                  // long text outputs fold the middle until clicked, keeping layout fast during scroll
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
 const joinSrc = (s) => (Array.isArray(s) ? s.join("") : typeof s === "string" ? s : "");
 const toSrc = (t) => { const out = t.split(/(?<=\n)/); return t === "" ? [] : out; };       // nbformat: a list of lines, each but the last ending in \n
@@ -139,17 +140,39 @@ function WidgetOut({ o }) {
   if (!s || /^\w+\((children|value|layout|description)=/.test(s)) return html`<div class="nb-o mute small">Interactive widget: run the cell to see it.</div>`;
   return html`<pre class="nb-o">${s.slice(0, MAX_OUT)}</pre>`;
 }
+const imgUrlReg = typeof FinalizationRegistry !== "undefined" ? new FinalizationRegistry((u) => { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } }) : null;
+const imgUrls = new WeakMap();
+function imgSrc(o, mime, raw) {
+  if (o && typeof o === "object") { const hit = imgUrls.get(o); if (hit) return hit; }
+  const b64 = joinSrc(raw).replace(/\s+/g, "");
+  if (b64.length < 32768 || typeof URL === "undefined" || !URL.createObjectURL) return "data:" + mime + ";base64," + b64;
+  try {
+    const bin = atob(b64), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    if (o && typeof o === "object") { imgUrls.set(o, url); if (imgUrlReg) imgUrlReg.register(o, url); }
+    return url;
+  } catch (e) { return "data:" + mime + ";base64," + b64; }
+}
+function LongPre({ text, cls }) {
+  const [full, setFull] = useState(false);
+  if (text.length <= SOFT_OUT || full) {
+    return html`<pre class=${cls}>${text.slice(0, MAX_OUT)}${text.length > MAX_OUT ? "\n…" : ""}</pre>${text.length > SOFT_OUT && html`<div class="nb-omore"><span>Showing ${Math.min(text.length, MAX_OUT).toLocaleString()} chars${text.length > MAX_OUT ? " (capped)" : ""}</span><button type="button" onClick=${() => setFull(false)}>Collapse</button></div>`}`;
+  }
+  const skipped = text.length - 22000;
+  return html`<pre class=${cls}>${text.slice(0, 8000)}</pre><div class="nb-omore"><span>… ${skipped.toLocaleString()} chars hidden (${Math.round(text.length / 1024)} KB total) …</span><button type="button" onClick=${() => setFull(true)}>Show full output</button></div><pre class=${cls}>${text.slice(-14000)}</pre>`;
+}
 function renderOutput(o) {
   const t = o.output_type, d = o.data || {};
-  if (t === "stream") { const s = fixCR(joinSrc(o.text)).replace(/\r/g, "").replace(ANSI, ""); return html`<pre class=${"nb-o " + (o.name === "stderr" ? "err" : "")}>${s.slice(0, MAX_OUT)}${s.length > MAX_OUT ? "\n…" : ""}</pre>`; }
-  if (t === "error") return html`<pre class="nb-o err">${((o.traceback || []).join("\n") || (o.ename + ": " + o.evalue)).replace(ANSI, "").slice(0, MAX_OUT)}</pre>`;
+  if (t === "stream") { const s = fixCR(joinSrc(o.text)).replace(/\r/g, "").replace(ANSI, ""); return s.length > SOFT_OUT ? html`<${LongPre} text=${s} cls=${"nb-o " + (o.name === "stderr" ? "err" : "")}/>` : html`<pre class=${"nb-o " + (o.name === "stderr" ? "err" : "")}>${s}</pre>`; }
+  if (t === "error") { const s = ((o.traceback || []).join("\n") || (o.ename + ": " + o.evalue)).replace(ANSI, ""); return s.length > SOFT_OUT ? html`<${LongPre} text=${s} cls="nb-o err"/>` : html`<pre class="nb-o err">${s}</pre>`; }
   if (t === "execute_result" || t === "display_data") {
     if (d[W_MIME]) return html`<${WidgetOut} o=${o}/>`;
-    for (const k of ["image/png", "image/jpeg", "image/gif"]) if (d[k]) return html`<div class="nb-o img"><img alt="output" src=${"data:" + k + ";base64," + joinSrc(d[k]).replace(/\s+/g, "")}/></div>`;
+    for (const k of ["image/png", "image/jpeg", "image/gif"]) if (d[k]) return html`<div class="nb-o img"><img alt="output" decoding="async" src=${imgSrc(o, k, d[k])}/></div>`;
     if (d["image/svg+xml"]) return html`<div class="nb-o img" dangerouslySetInnerHTML=${{ __html: clean(joinSrc(d["image/svg+xml"]), { USE_PROFILES: { svg: true, svgFilters: true } }) }}></div>`;
     if (d["text/html"]) return html`<div class="nb-o html" dangerouslySetInnerHTML=${{ __html: clean(joinSrc(d["text/html"]).slice(0, MAX_OUT * 5), { FORBID_TAGS: ["style", "form", "input", "button"] }) }}></div>`;
-    if (d["text/markdown"]) return html`<div class="nb-o"><${Md} text=${joinSrc(d["text/markdown"])}/></div>`;
-    if (d["text/plain"]) { const s = joinSrc(d["text/plain"]).replace(ANSI, ""); return html`<pre class="nb-o">${s.slice(0, MAX_OUT)}</pre>`; }
+    if (d["text/markdown"]) return html`<div class="nb-o"><${FastMd} text=${joinSrc(d["text/markdown"])}/></div>`;
+    if (d["text/plain"]) { const s = joinSrc(d["text/plain"]).replace(ANSI, ""); return s.length > SOFT_OUT ? html`<${LongPre} text=${s} cls="nb-o"/>` : html`<pre class="nb-o">${s}</pre>`; }
     const kinds = Object.keys(d); return kinds.length ? html`<div class="nb-o mute small">[${kinds.join(", ")}]: shown in Jupyter</div>` : null;
   }
   return null;
@@ -202,7 +225,7 @@ export function Notebook({ id, path, ver, api, put, onSaved, dirtyRef }) {
             <button class="ibtn sm" title="Move up" aria-label="Move up" disabled=${!i} onClick=${() => move(i, -1)}>${Ic("up", 13)}</button><button class="ibtn sm" title="Move down" aria-label="Move down" disabled=${i === cells.length - 1} onClick=${() => move(i, 1)}>${Ic("down", 13)}</button>
             ${c.type === "code" && c.outputs.length > 0 && html`<button class="ibtn sm" title="Clear this cell's output" aria-label="Clear output" onClick=${() => upd(c.key, () => ({ outputs: [], cleared: true }))}>${Ic("x", 13)}</button>`}
             <button class="ibtn sm bad" title="Delete cell" aria-label="Delete cell" onClick=${() => remove(c.key)}>${Ic("trash", 13)}</button></div>
-          ${c.type === "markdown" && edit !== c.key ? html`<div class="nb-md" title="Double-click to edit" onDblClick=${() => setEdit(c.key)}>${c.src.trim() ? html`<${Md} text=${c.src}/>` : html`<span class="mute small">Empty text cell: double-click to write.</span>`}</div>`
+          ${c.type === "markdown" && edit !== c.key ? html`<div class="nb-md" title="Double-click to edit" onDblClick=${() => setEdit(c.key)}>${c.src.trim() ? html`<${FastMd} text=${c.src}/>` : html`<span class="mute small">Empty text cell: double-click to write.</span>`}</div>`
             : html`<${CellCode} value=${c.src} lang=${c.type === "code" ? lang : c.type === "markdown" ? "markdown" : ""} autofocus=${edit === c.key && on} onChange=${(v) => upd(c.key, () => ({ src: v }))} onKey=${onKey(c, i)}/>`}
           ${c.type === "code" && c.outputs.length > 0 && html`<div class="nb-outs">${c.outputs.map((o, j) => html`<${Output} key=${j} o=${o}/>`)}</div>`}
         </div></div>${adder(i + 1)}`; })}</div>

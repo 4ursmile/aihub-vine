@@ -205,6 +205,21 @@ Write-Host ""
 """
 
 
+ASSET_EXT = frozenset({".js", ".mjs", ".css", ".html", ".json", ".svg", ".wasm", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico",
+                       ".woff", ".woff2", ".ttf", ".otf"})
+
+
+class Assets(StaticFiles):
+    """/static serves web assets only: a .py, .md, .toml, .env, source map or dotfile that ends up in the folder is a 404, so the
+    server's own code and notes can never be read through a /static path (StaticFiles already refuses .. and symlinks out)."""
+
+    async def get_response(self, path, scope):
+        parts = [x for x in str(path).replace("\\", "/").split("/") if x]
+        if not parts or any(x.startswith(".") for x in parts) or os.path.splitext(parts[-1])[1].lower() not in ASSET_EXT:
+            return PlainTextResponse("Not Found", status_code=404)
+        return await super().get_response(path, scope)
+
+
 def create_app(settings: Settings = None) -> FastAPI:
     s = settings or Settings.from_env()
     os.makedirs(s.data_dir, exist_ok=True)
@@ -415,7 +430,7 @@ def create_app(settings: Settings = None) -> FastAPI:
         return _docs_page('', '<body><redoc spec-url="%s" hide-logo></redoc><script src="static/vendor/redoc.standalone.js"></script></body>'
                           % basepath.url("/openapi.json"), csp=CSP + "; worker-src 'self' blob:")
 
-    app.mount("/static", StaticFiles(directory=os.path.join(HERE, "static")), name="static")
+    app.mount("/static", Assets(directory=os.path.join(HERE, "static")), name="static")
     return app
 
 

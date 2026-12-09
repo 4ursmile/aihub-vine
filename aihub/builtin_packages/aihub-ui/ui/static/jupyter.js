@@ -8,13 +8,14 @@ import { toast, guard, escPush, Seg, Modal, Switch, Pop, confirmBox, ask, CtxMen
 import { Output, notebookJson, parseNotebook, cellsOf, fixCR, widgetEvent, widgetSnap } from "./notebook.js";
 import { Grid } from "./sqlstudio.js";
 import { drag, normLay, mapLay, filterLay, openLay, moveLay, canSplit, splitLay, joinLay, layGrid, gripDrag, barIndex, zoneSide, glide, stopGlide } from "./panes.js";
-import { DataView, frameFromHtml, frameFromResource } from "./dataviz.js";
-import { Md } from "./blocks.js";
-import { useHl, colorize, esc, langOf } from "./code.js";
+import { DataView, frameFromHtml, frameFromResource, isDataFrameHtml } from "./dataviz.js";
+import { Md, FastMd } from "./blocks.js";
+import { useHl, loadHl, colorize, esc, langOf } from "./code.js";
 import { CodeBox, IDENT, KW } from "./codebox.js";
 import { sqlComplete, sqlSignature, SQL_WORDS } from "./sqlintel.js";
 import { loadXterm, wireTerm, termSuggestOn, setTermSuggest, termTheme } from "./term.js";
 import { NbChat } from "./nbchat.js";
+import { FileBrowser } from "./finder.js";
 
 const LS = { get(k, d) { try { const v = localStorage.getItem("nbj_" + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem("nbj_" + k, JSON.stringify(v)); } catch (e) { /* private mode */ } } };
 const enc = encodeURIComponent, sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -37,6 +38,7 @@ const withViz = (c, k, spec) => {
   raw.metadata = md; return raw;
 };
 const frameOf = (o) => { if (o.output_type !== "display_data" && o.output_type !== "execute_result") return null; const d = o.data || {}; return (d["application/vnd.dataresource+json"] && frameFromResource(d["application/vnd.dataresource+json"])) || frameFromHtml(join(d["text/html"])); };
+const hasDataFrame = (o) => { if (!o || (o.output_type !== "display_data" && o.output_type !== "execute_result")) return false; const d = o.data || {}; return !!(d["application/vnd.dataresource+json"] || isDataFrameHtml(join(d["text/html"]))); };
 // output view per cell, in the standard nbformat fields so Jupyter shows the same: metadata.jupyter.outputs_hidden (+ collapsed) and metadata.scrolled
 const metaOf = (c) => (c.raw && c.raw.metadata) || {};
 const hiddenOf = (c) => !!((metaOf(c).jupyter || {}).outputs_hidden || metaOf(c).collapsed === true);
@@ -49,7 +51,7 @@ const hasOut = (c) => c.type === "code" && (c.outputs.length > 0 || !!c.sqlres);
 // A box scrolls on the selected cell or an actively running cell (the wheel over any other cell's output scrolls the notebook, like VS Code):
 // the page no longer gets stuck on every output it passes. A box that holds more than it shows fades at the bottom ("more").
 function OutBox({ scroll, running, children }) {
-  const r = useRef(), stick = useRef(true), prog = useRef(false), lastTop = useRef(0);
+  const r = useRef(), wrap = useRef(), stick = useRef(true), prog = useRef(false), lastTop = useRef(0);
   const [stuck, setStuck] = useState(true);
   const scrollToBot = (el) => {
     const before = el.scrollTop;
@@ -59,27 +61,24 @@ function OutBox({ scroll, running, children }) {
   useEffect(() => {
     if (running) { stick.current = true; setStuck(true); }
   }, [running]);
-  useLayoutEffect(() => {
-    const el = r.current; if (!el) return;
-    if (!scroll) { el.classList.remove("more"); return; }
-    const upd = () => el.classList.toggle("more", el.scrollHeight > el.clientHeight + 4);
-    upd();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(upd);
-    ro.observe(el);
-    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(() => {
-      upd();
+  useEffect(() => {
+    const el = r.current, w = wrap.current; if (!el || !w) return;
+    if (!scroll) { w.classList.remove("more"); return; }
+    let raf = 0;
+    const upd = () => {
+      raf = 0;
+      w.classList.toggle("more", el.scrollHeight > el.clientHeight + 4);
       if (running && stick.current) scrollToBot(el);
-    }) : null;
+    };
+    const sched = () => { if (!raf) raf = requestAnimationFrame(upd); };
+    sched();
+    if (!running) return () => { if (raf) cancelAnimationFrame(raf); };
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(sched) : null;
+    if (ro) ro.observe(el);
+    const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(sched) : null;
     if (mo) mo.observe(el, { childList: true, subtree: true, characterData: true });
-    return () => { ro.disconnect(); if (mo) mo.disconnect(); };
-  }, [scroll, running]);
-  useLayoutEffect(() => {
-    const el = r.current;
-    if (!el || !scroll) return;
-    el.classList.toggle("more", el.scrollHeight > el.clientHeight + 4);
-    if (running && stick.current) scrollToBot(el);
-  });
+    return () => { if (raf) cancelAnimationFrame(raf); if (ro) ro.disconnect(); if (mo) mo.disconnect(); };
+  }, [scroll, running, children]);
   const onScroll = (e) => {
     const el = e.currentTarget;
     if (prog.current) { prog.current = false; lastTop.current = el.scrollTop; return; }
@@ -95,7 +94,7 @@ function OutBox({ scroll, running, children }) {
     stick.current = true; setStuck(true);
     scrollToBot(el);
   };
-  return html`<div class="nb-outw"><div ref=${r} class=${"nb-outs " + (scroll ? "scroll" : "full")} onScroll=${onScroll}>${children}</div>${scroll && running && !stuck && html`<button type="button" class="nbj-outjump" title="Follow latest output" onClick=${toBottom}>${Ic("down", 12)} Latest output</button>`}</div>`;
+  return html`<div ref=${wrap} class="nb-outw"><div ref=${r} class=${"nb-outs " + (scroll ? "scroll" : "full")} onScroll=${onScroll}>${children}</div>${scroll && running && !stuck && html`<button type="button" class="nbj-outjump" title="Follow latest output" onClick=${toBottom}>${Ic("down", 12)} Latest output</button>`}</div>`;
 }
 // collapsible headings: a text cell that starts with a heading folds every cell after it up to the next heading of the same or a higher level.
 // Kept in the metadata JupyterLab (jp-MarkdownHeadingCollapsed) and the classic notebook (heading_collapsed) use
@@ -132,19 +131,32 @@ const outText = (c, n = 300) => { const s = (c.outputs || []).map((o) => (o.outp
 const errText = (c) => { const e = (c.outputs || []).find((o) => o.output_type === "error"); return e ? (e.traceback || []).join("\n").replace(ANSI, "") || e.ename + ": " + e.evalue : c.sqlres && !c.sqlres.ok ? c.sqlres.error : c.sqlres && c.sqlres.assigned && !c.sqlres.assigned.ok ? c.sqlres.assigned.error : ""; };
 
 // ---------- one output: rich HTML that needs scripts (plotly, bokeh) runs in a sandboxed frame served by the UI, everything else is the shared renderer
+const frameSrcCache = new WeakMap(), dfCache = new WeakMap();
+const dfNote = (df) => (df ? "from the " + df.rows.length + " rows printed" + (df.partial ? " (output was cut: show more rows for full charts)" : "") : "");
 function Out({ o, post, viz, onViz }) {
   const d = o.data || {}, h = join(d["text/html"]);
-  const [src, setSrc] = useState(""), [fh, setFh] = useState(0), fr = useRef();
-  const df = useMemo(() => frameOf(o), [o]);
+  const cached = o && typeof o === "object" ? frameSrcCache.get(o) : "";
+  const [src, setSrc] = useState(cached || ""), [fh, setFh] = useState(0), fr = useRef();
+  const isDf = useMemo(() => hasDataFrame(o), [o]);
+  const getDf = useCallback(() => {
+    if (!o || typeof o !== "object") return frameOf(o);
+    if (dfCache.has(o)) return dfCache.get(o);
+    const v = frameOf(o); dfCache.set(o, v); return v;
+  }, [o]);
   const rich = (o.output_type === "display_data" || o.output_type === "execute_result") && h && /<script/i.test(h) && !d["image/png"];
-  useEffect(() => { if (rich) post("jupyter/frame", { html: h }).then((r) => setSrc("/nbframe/" + r.id)).catch(() => {}); }, [rich, h]);
+  useEffect(() => {
+    if (!rich) return;
+    const hit = o && typeof o === "object" ? frameSrcCache.get(o) : "";
+    if (hit) { setSrc(hit); return; }
+    post("jupyter/frame", { html: h }).then((r) => { const u = "/nbframe/" + r.id; if (o && typeof o === "object") frameSrcCache.set(o, u); setSrc(u); }).catch(() => {});
+  }, [rich, h, o]);
   useEffect(() => {                                                      // the frame reports its content height: no scroll of its own inside the output panel
     if (!src) return;
     const on = (e) => { if (fr.current && e.source === fr.current.contentWindow && e.data && e.data.nbframe && +e.data.h > 0) setFh(Math.min(4000, Math.max(60, Math.round(+e.data.h)))); };
     addEventListener("message", on); return () => removeEventListener("message", on);
   }, [src]);
   if (rich) return src ? html`<iframe ref=${fr} class="nbj-frame" sandbox="allow-scripts allow-popups" src=${src} title="Interactive output" scrolling=${fh ? "no" : undefined} style=${fh ? "height:" + fh + "px" : ""}></iframe>` : html`<div class="nb-o mute small">Loading output…</div>`;
-  if (df) return html`<${DataView} res=${df} spec=${viz} onSpec=${onViz} table=${html`<${Output} o=${o}/>`} note=${"from the " + df.rows.length + " rows printed" + (df.partial ? " (output was cut: show more rows for full charts)" : "")}/>`;
+  if (isDf) return html`<${DataView} getRes=${getDf} spec=${viz} onSpec=${onViz} table=${html`<${Output} o=${o}/>`} note=${dfNote}/>`;
   return html`<${Output} o=${o}/>`;
 }
 
@@ -337,7 +349,42 @@ function memo(C, same) {
   class M extends Component { shouldComponentUpdate(n) { return !same(this.props, n); } render(p) { return h(C, p); } }
   return M;
 }
-const sameCell = (a, b) => { for (const k in b) if (k === "marks" ? JSON.stringify(a.marks) !== JSON.stringify(b.marks) : a[k] !== b[k]) return false; return true; };
+const sameCell = (a, b) => { for (const k in b) if (a[k] !== b[k]) return false; return true; };
+// lightweight static code preview for unselected cells: zero <textarea>, zero CodeBox hooks; clicking places the caret at the exact clicked offset
+function clickOffsetInPre(pre, x, y) {
+  let range = null;
+  if (document.caretRangeFromPoint) range = document.caretRangeFromPoint(x, y);
+  else if (document.caretPositionFromPoint) {
+    const p = document.caretPositionFromPoint(x, y);
+    if (p) { range = document.createRange(); range.setStart(p.offsetNode, p.offset); }
+  }
+  if (!range || !pre.contains(range.startContainer)) return null;
+  const r = document.createRange();
+  r.selectNodeContents(pre);
+  r.setEnd(range.startContainer, range.startOffset);
+  return r.toString().length;
+}
+function StaticCode({ value, lang, marks, onPick }) {
+  const h = useHl(), preRef = useRef(null);
+  const hl = useMemo(() => colorize(h, lang, value), [h, lang, value]);
+  const mk = useMemo(() => {
+    if (!marks || !marks.length) return "";
+    let o = "", at = 0;
+    for (const [a, b, on] of marks) {
+      if (a < at || b > value.length) continue;
+      o += esc(value.slice(at, a)) + "<mark" + (on ? ' class="on"' : "") + ">" + esc(value.slice(a, b)) + "</mark>";
+      at = b;
+    }
+    return o + esc(value.slice(at)) + "\n";
+  }, [marks, value]);
+  const onDown = (e) => {
+    if (e.button !== 0 || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+    e.stopPropagation();
+    const off = preRef.current ? clickOffsetInPre(preRef.current, e.clientX, e.clientY) : null;
+    onPick(off);
+  };
+  return html`<div class="nb-src syn static" onPointerDown=${onDown}>${mk && html`<pre class="nbj-marks" aria-hidden="true" dangerouslySetInnerHTML=${{ __html: mk }}></pre>`}<pre ref=${preRef} dangerouslySetInnerHTML=${{ __html: hl + "\n" }}></pre></div>`;
+}
 // how long a running cell has run (replaces Jupyter's [*]); it lives in the cell's gutter, positioned so it never moves the cell
 function Elapsed() {
   const [t0] = useState(Date.now), [, tick] = useState(0);
@@ -346,8 +393,7 @@ function Elapsed() {
   return n < 60 ? n + "s" : Math.floor(n / 60) + "m" + String(n % 60).padStart(2, "0");
 }
 const CELL_TYPE = (x) => (sqlOf(x) ? "sql" : x.type);
-// the height an off-screen cell is given before it renders (content-visibility): close to the real one, so the scrollbar and the page do not
-// jump while you scroll into cells never shown yet (a fixed 120 px made long notebooks lurch). Once shown, the browser keeps the real size.
+// the height an unmounted cell is given before it renders: close to the real one so the scrollbar stays accurate; once mounted, its real height is measured
 const estCache = new WeakMap();
 const nLines = (t) => { let n = 1; for (let i = t.indexOf("\n"); i >= 0; i = t.indexOf("\n", i + 1)) n++; return n; };
 const estH = (c) => {
@@ -373,7 +419,9 @@ const Cell = memo(function Cell({ c, i, last, sel, edit, fold, rs, aiOpen, marks
   // fold: "" (not a heading), "o" (open heading), "c:N:R" (collapsed: N cells hidden, R of them running)
   const [fN, fR] = fold && fold[0] === "c" ? fold.slice(2).split(":").map(Number) : [0, 0], folded = fold && fold[0] === "c";
   const mdView = c.type === "markdown" && !(sel && (edit || !c.src.trim()));
-  return html`<div class="nb-cw" style=${"contain-intrinsic-size:auto " + estH(c) + "px"}><div data-ck=${c.key} tabindex="-1" class=${"nb-cell " + c.type + (sql ? " sql" : "") + (sel ? " sel" : "") + (running ? " run" : waiting ? " wait" : "") + (c.stale ? " stale" : "") + (folded ? " folded" : "")} onPointerDown=${() => F().select(c.key)} onFocusIn=${() => F().focused(c.key)} onContextMenu=${(e) => F().openCtx(c, e)}>
+  const codeLang = sql ? "sql" : c.type === "code" ? lang : c.type === "markdown" ? "markdown" : "";
+  const pick = sel ? F().takeCaret(c.key) : null;
+  return html`<div data-cw=${c.key} class=${"nb-cw" + (sel ? " sel" : "") + (running ? " run" : "")}><div data-ck=${c.key} tabindex="-1" class=${"nb-cell " + c.type + (sql ? " sql" : "") + (sel ? " sel" : "") + (running ? " run" : waiting ? " wait" : "") + (c.stale ? " stale" : "") + (folded ? " folded" : "")} onPointerDown=${() => F().select(c.key)} onFocusIn=${() => F().focused(c.key)} onContextMenu=${(e) => F().openCtx(c, e)}>
     <div class="nb-gut">${fold ? html`<button class=${"nbj-fold" + (folded ? "" : " o")} title=${folded ? "Expand this section" : "Collapse this section"} aria-label=${folded ? "Expand section" : "Collapse section"} aria-expanded=${!folded} onPointerDown=${(e) => e.stopPropagation()} onClick=${(e) => { e.stopPropagation(); F().toggleFold(c.key); }}>${Ic("right", 13)}</button>` : ""}${c.type === "code" ? html`<button class=${"nbj-run" + (running ? " busy" : waiting ? " wait" : "")} title=${running ? "Running: click to interrupt" : waiting ? "Waiting for the cell before it: click to stop the run" : "Run cell (Shift+Enter)"} aria-label=${running ? "Interrupt the kernel" : waiting ? "Waiting, stop the run" : "Run cell"} onClick=${(e) => { e.stopPropagation(); if (running || waiting) F().interrupt(); else F().runCell(c.key); }}>${running ? html`<i class="nbj-ring" aria-hidden="true"></i>${Ic("stop", 9)}` : waiting ? html`<span class="nbj-wait" aria-hidden="true">${Ic("clock", 14)}</span>` : Ic("play", 12)}</button><span class="mono nbj-n">${running ? html`<${Elapsed} key=${"r" + c.key}/>` : waiting ? "" : sql ? "sql" : ec ? "[" + ec + "]" : "[ ]"}</span>` : ""}</div>
     <div class="nb-body">
       <div class="nb-tools">
@@ -386,8 +434,9 @@ const Cell = memo(function Cell({ c, i, last, sel, edit, fold, rs, aiOpen, marks
         <label class="mute small">into <input class="nbj-var" placeholder="no variable" value=${sql.var || ""} onInput=${(e) => F().setSql(c.key, { var: e.target.value.replace(/[^A-Za-z0-9_]/g, "") })} aria-label="Python variable"/></label>
         <label class="mute small">rows <select value=${sql.limit || 10000} onChange=${(e) => F().setSql(c.key, { limit: +e.target.value })}>${[100, 1000, 10000, 50000, 200000].map((n) => html`<option value=${n}>${n.toLocaleString()}</option>`)}</select></label>
         ${!conns.length && html`<span class="mute small">Add a database in Data Studio first.</span>`}</div>`}
-      ${mdView ? html`<div class="nb-md" title="Click to edit (Enter on a selected cell)" onClick=${() => F().editMd(c.key)}>${c.src.trim() ? html`<${Md} text=${c.src}/>` : html`<span class="mute small">Empty text cell. Click to write.</span>`}</div>`
-        : html`<${CodeBox} value=${c.src} lang=${sql ? "sql" : c.type === "code" ? lang : c.type === "markdown" ? "markdown" : ""} autofocus=${sel && !c.src}
+      ${mdView ? html`<div class="nb-md" title="Click to edit (Enter on a selected cell)" onClick=${() => F().editMd(c.key)}>${c.src.trim() ? html`<${FastMd} text=${c.src}/>` : html`<span class="mute small">Empty text cell. Click to write.</span>`}</div>`
+        : !sel && !edit ? html`<${StaticCode} value=${c.src} lang=${codeLang} marks=${marks} onPick=${(off) => F().selectEdit(c.key, off)}/>`
+        : html`<${CodeBox} value=${c.src} lang=${codeLang} autofocus=${!!pick || (sel && !c.src)} initCaret=${pick ? pick.pos : null}
             onChange=${(v) => { F().upd(c.key, { src: v }); if (c.type === "markdown" && !edit) F().setMdEdit(c.key); }} onKey=${(e) => F().key(c.key, e)} delay=${c.type === "code" && !sql ? sugg : 0}
             intel=${c.type === "code"} marks=${marks} hist=${F().histOf(c.key)} onAi=${(s2, m) => F().setAi({ s: s2, m: m || "" })} words=${sql ? SQL_WORDS : F().wordsFor(c.key)}
             complete=${sql ? sqlComplete(F().post, connId) : kOk ? (code, pos) => F().kern.complete(code, pos) : null}
@@ -480,12 +529,16 @@ function RunFollowBar({ run, runQueue, cells, followRun, userPaused, runPos, onF
 }
 
 // ---------- the notebook
-function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, onExpose, onOutline, onFileMenu, onRunState, onSpy, regApi }) {
+const VIRT_MIN = 28, OVERSCAN_TOP = 1200, OVERSCAN_BOT = 1600, WIN_HYST = 500;
+const escAttr = (k) => String(k).replace(/["\\]/g, "\\$&");
+function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, onExpose, onOutline, onFileMenu, onRunState, onSpy, isTocOpen, regApi }) {
   const [mdEdit, setMdEdit] = useState(null), [chat, setChat] = useState(() => !!LS.get("chat_" + server + "|" + path, false)), [dock, setDockS] = useState(() => LS.get("chatdock", false)), hiddenRef = useRef({});
   const [cells, setCells] = useState(null), [dirty, setDirty] = useState(false), [err, setErr] = useState(""), [sel, setSelS] = useState(null), [run, setRun] = useState({}), [aiOpen, setAiOpen] = useState(null);
   const [followRun, setFollowRunS] = useState(() => LS.get("follow_run", true)), [userPaused, setUserPausedS] = useState(false), [runQueue, setRunQueue] = useState(null), [runPos, setRunPos] = useState("in");
   // the selected cell, also in a ref: key handlers read it before the next render (a fast second Shift+Enter saw the old cell and ran it again)
   const selR = useRef(null), setSel = (k) => { selR.current = k; setSelS(k); };
+  const caretRef = useRef(null);
+  const takeCaret = (k) => { const p = caretRef.current; if (p && p.key === k) { caretRef.current = null; return p; } return null; };
   const runRef = useRef({}), followRunRef = useRef(followRun), userPausedRef = useRef(false);
   runRef.current = run;
   const setFollowRun = (v) => { followRunRef.current = !!v; setFollowRunS(!!v); LS.set("follow_run", !!v); if (v) { userPausedRef.current = false; setUserPausedS(false); } };
@@ -493,7 +546,53 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   const nbRef = useRef(null), cellsRef = useRef([]), dids = useRef({}), runAll = useRef(false), fx = useRef(null), lastPut = useRef("");
   const cellsEl = useRef(null), follow = useRef(null), hists = useRef({}), ust = useRef({ un: [], re: [] }), [, setUv] = useState(0);
   const outlineRef = useRef([]), outlineReady = useRef(false), spyLock = useRef(null), lastSpy = useRef(""), pingTimers = useRef(new WeakMap());
-  const cellEl = (k) => { const sc = cellsEl.current; if (!sc || !k) return null; return sc.querySelector('[data-ck="' + String(k).replace(/["\\]/g, "\\$&") + '"]'); };
+  const heightsRef = useRef(new Map()), visRef = useRef([]), anchorRef = useRef(null), cellRo = useRef(null), wordsCache = useRef({ key: "", len: 0, base: null });
+  const [win, setWin] = useState({ s: 0, e: 12, topPx: 0, botPx: 2600 });
+  const winRef = useRef(win); winRef.current = win;
+  const [pinKey, setPinKey] = useState(null);
+  const heightOf = (c) => {
+    const m = heightsRef.current.get(c.key);
+    const hid = hiddenOf(c), scr = scrollOf(c), outN = (c.outputs ? c.outputs.length : 0) + (c.sqlres ? 1 : 0);
+    if (m && m.hidden === hid && m.scroll === scr && m.outN === outN) return m.h;
+    return estH(c);
+  };
+  const recordH = (c, h) => {
+    if (!c || !(h > 0)) return;
+    heightsRef.current.set(c.key, { h: Math.round(h), hidden: hiddenOf(c), scroll: scrollOf(c), outN: (c.outputs ? c.outputs.length : 0) + (c.sqlres ? 1 : 0) });
+  };
+  const cellOffset = (key) => {
+    let y = 0;
+    for (const item of visRef.current) { if (item.c.key === key) return y; y += heightOf(item.c); }
+    return y;
+  };
+  const calcWin = (list, scrollTop, viewH) => {
+    const n = list.length;
+    if (n <= VIRT_MIN) return { s: 0, e: Math.max(0, n - 1), topPx: 0, botPx: Infinity };
+    const lo = Math.max(0, scrollTop - OVERSCAN_TOP), hi = scrollTop + (viewH || 900) + OVERSCAN_BOT;
+    let y = 0, s = 0, e = n - 1, foundS = false, topPx = 0, botPx = 0;
+    for (let k = 0; k < n; k++) {
+      const h = heightOf(list[k].c);
+      if (!foundS && y + h >= lo) { s = k; topPx = y; foundS = true; }
+      y += h;
+      if (y >= hi) { e = k; botPx = y; break; }
+    }
+    if (!foundS) { s = Math.max(0, n - 12); topPx = Math.max(0, y - OVERSCAN_TOP); }
+    if (!botPx) botPx = y;
+    return { s, e, topPx, botPx };
+  };
+  const cellEl = (k) => { const sc = cellsEl.current; if (!sc || !k) return null; return sc.querySelector('[data-ck="' + escAttr(k) + '"]'); };
+  const ensureMounted = (k, snapScroll = false) => {
+    if (!k) return;
+    setPinKey((p) => (p === k ? p : k));
+    const sc = cellsEl.current, list = visRef.current;
+    if (!snapScroll || !sc || list.length <= VIRT_MIN || cellEl(k)) return;
+    const vh = sc.clientHeight || 900, y = cellOffset(k);
+    const target = Math.max(0, Math.round(y - Math.min(vh * 0.25, 160)));
+    anchorRef.current = null;
+    sc.scrollTop = target;
+    const nw = calcWin(list, target, vh);
+    winRef.current = nw; setWin(nw);
+  };
   const flashCell = (el) => {
     const cell = el && el.closest ? el.closest(".nb-cell") : el; if (!cell) return;
     const prev = pingTimers.current.get(cell); if (prev) clearTimeout(prev);
@@ -505,10 +604,10 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   const nbKernel = nbRef.current && ((nbRef.current.metadata || {}).kernelspec || {}).name;
   const kern = useKernel(server, path, nbKernel || "", post, api, !!cells);
   dirtyRef.current = dirty;
-  useEffect(() => () => { dirtyRef.current = false; }, []);
+  useEffect(() => { loadHl(); return () => { dirtyRef.current = false; }; }, []);
   useEffect(() => { if (!dirty) return; const b = (e) => { e.preventDefault(); e.returnValue = ""; }; addEventListener("beforeunload", b); return () => removeEventListener("beforeunload", b); }, [dirty]);
   const load = () => post("jupyter/file/get", { server, path }).then((r) => {
-    try { const nb = typeof r.content === "string" ? parseNotebook(r.content) : r.content; if (!nb || !Array.isArray(nb.cells)) throw new Error("not a notebook"); nbRef.current = nb; lastPut.current = ""; outlineReady.current = false; ust.current = { un: [], re: [] }; hists.current = {}; setCells(cellsOf(nb)); setDirty(false); setErr(""); }
+    try { const nb = typeof r.content === "string" ? parseNotebook(r.content) : r.content; if (!nb || !Array.isArray(nb.cells)) throw new Error("not a notebook"); nbRef.current = nb; lastPut.current = ""; outlineReady.current = false; ust.current = { un: [], re: [] }; hists.current = {}; heightsRef.current.clear(); setPinKey(null); const cs = cellsOf(nb); const nw = calcWin(cs.map((c, origIdx) => ({ c, origIdx })), 0, (cellsEl.current && cellsEl.current.clientHeight) || innerHeight || 900); winRef.current = nw; setWin(nw); setCells(cs); setDirty(false); setErr(""); }
     catch (e) { setErr("Cannot read this notebook: " + e.message); }
   }).catch((e) => setErr(e.message));
   useEffect(() => { setCells(null); load(); }, [server, path]);
@@ -537,9 +636,22 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   };
   const retype = (key, t) => updU(key, (x) => (t === "sql" ? { type: "code", raw: sqlOf(x) ? x.raw : newSql(x) } : { type: t, raw: sqlOf(x) ? withSql(x, null) : x.raw }));
   const setSql = (key, patch) => upd(key, (x) => ({ raw: withSql(x, { ...sqlOf(x), ...patch }) }));
-  const wordsFor = (key) => () => {                          // names used in this notebook, nearest cells first (cheap: only runs while you type a word)
-    const out = new Set(KW), cs = cellsRef.current, i = cs.findIndex((c) => c.key === key);
-    for (let d = 0; d < cs.length; d++) for (const j of [i - d, i + d]) { const c = cs[j]; if (c && c.type === "code") for (const w of c.src.match(IDENT) || []) out.add(w); if (out.size > 600) return out; }
+  const wordsFor = (key) => () => {                          // names used in this notebook, nearest cells first (cached across keystrokes in the same cell)
+    const cs = cellsRef.current, wc = wordsCache.current;
+    let base = wc.base;
+    if (wc.key !== key || !base || wc.len !== cs.length) {
+      base = new Set(KW);
+      const i = cs.findIndex((c) => c.key === key);
+      for (let d = 1; d < cs.length; d++) {
+        for (const j of [i - d, i + d]) { const c = cs[j]; if (c && c.type === "code") for (const w of c.src.match(IDENT) || []) base.add(w); if (base.size > 520) break; }
+        if (base.size > 520) break;
+      }
+      wc.key = key; wc.len = cs.length; wc.base = base;
+    }
+    const cur = cs.find((c) => c.key === key);
+    if (!cur || cur.type !== "code") return base;
+    const out = new Set(base);
+    for (const w of cur.src.match(IDENT) || []) { out.add(w); if (out.size > 600) break; }
     return out;
   };
   const ctxFor = (key) => () => { const i = cellsRef.current.findIndex((c) => c.key === key); return cellsRef.current.slice(Math.max(0, i - 8), i < 0 ? 0 : i).map((c) => ({ type: sqlOf(c) ? "sql" : c.type, src: c.src.slice(0, 1500), out: outText(c) })); };
@@ -682,7 +794,7 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   // the match N: its cell opens (folded section, text cell shown as source) and the match itself (not just its cell: a long cell hid it) comes to the middle
   const goto = (i, list = matches) => {
     if (!list.length) return; const n = (i + list.length) % list.length; setFnd((f) => f && { ...f, i: n }); const m = list[n];
-    unfoldTo(m.key); setSel(m.key);
+    unfoldTo(m.key); setSel(m.key); ensureMounted(m.key, true);
     const c = cellsRef.current.find((x) => x.key === m.key); if (c && c.type === "markdown") setMdEdit(m.key); else setMdEdit(null);
     requestAnimationFrame(() => scrollCell(() => { const el = cellEl(m.key); return el && (el.querySelector(".nbj-marks mark.on") || el); }, placeMid));
   };
@@ -702,7 +814,13 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   };
   const replaceAll = () => { const re = findRe(); if (!re || !matches.length) return; const keys = new Set(matches.map((m) => m.key)), n = matches.length; mut((cs) => cs.map((c) => (keys.has(c.key) ? { ...c, src: c.src.replace(re, fnd.rx ? fnd.r : () => fnd.r) } : c))); toast(n + " replaced · " + (isMacJ ? "⌘" : "Ctrl+") + "Z outside the editor (or the undo button) takes it back"); };
   const closeFind = () => { setFnd(null); const k = selR.current; if (k) focusCell(k, false); };
-  const marksOf = (k) => (fnd && matches.length ? matches.filter((m) => m.key === k).map((m) => [m.start, m.end, m === matches[fnd.i]]) : null);
+  const marksByCell = useMemo(() => {
+    if (!fnd || !matches.length) return null;
+    const map = new Map(), cur = matches[fnd.i];
+    for (const m of matches) { let a = map.get(m.key); if (!a) { a = []; map.set(m.key, a); } a.push([m.start, m.end, m === cur]); }
+    return map;
+  }, [matches, fnd && fnd.i]);
+  const marksOf = (k) => (marksByCell ? marksByCell.get(k) || null : null);
   useEffect(() => {                                                      // the headings for the Contents panel: immediate on load, debounced while typing
     if (!onOutline || !cells) return;
     const build = () => {                                                // each heading with the cells of its section (sub-sections included): run, error, fold counts
@@ -740,17 +858,24 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
       foldAll: (on) => fx.current && fx.current.foldAll(on),
       setFollowRun: (v) => fx.current && fx.current.setFollowRun(v),
       interrupt: () => fx.current && fx.current.interrupt(),
+      syncSpy: () => measureScrollRef.current && measureScrollRef.current(),
     });
     return () => regApi(path, null);
   }, [path]);
   const saving = useRef(false), [auto, setAuto] = useState(() => LS.get("auto", true)), [busySave, setBusySave] = useState(false), [saveErr, setSaveErr] = useState("");
+  const autoRef = useRef(auto); autoRef.current = auto;
   const persistRef = useRef(persist); persistRef.current = persist;
   const flush = async () => { if (saving.current) return; saving.current = true; setBusySave(true); try { await persistRef.current(); setSaveErr(""); } catch (e) { setSaveErr(e.message); } saving.current = false; setBusySave(false); };
-  useEffect(() => {                                                      // auto-save: 1.5 s after the last change, when the tab is hidden, and when you leave
-    if (!dirty || !auto) return;
-    const t = setTimeout(flush, 1500), hide = () => { if (document.visibilityState === "hidden") flush(); };
+  const flushRef = useRef(flush); flushRef.current = flush;
+  useEffect(() => {
+    const hide = () => { if (document.visibilityState === "hidden" && dirtyRef.current && autoRef.current) flushRef.current(); };
     document.addEventListener("visibilitychange", hide);
-    return () => { clearTimeout(t); document.removeEventListener("visibilitychange", hide); };
+    return () => document.removeEventListener("visibilitychange", hide);
+  }, []);
+  useEffect(() => {                                                      // auto-save: 1.5 s after the last change
+    if (!dirty || !auto) return;
+    const t = setTimeout(() => flushRef.current(), 1500);
+    return () => clearTimeout(t);
   }, [dirty, auto, cells]);
   const openFind = () => {                                               // the selected text (one line) is what you look for
     const a = document.activeElement, t = a && a.tagName === "TEXTAREA" && a.closest(".nb-cells") ? a.value.slice(a.selectionStart, a.selectionEnd) : "";
@@ -769,6 +894,7 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   // and a quick second Shift+Enter (or a busy page) then ran the old cell again while only the highlight moved on.
   // CARET: "end" (default) or "start" (Shift+Enter: a long next cell shows its first lines, the caret must be there too)
   const focusCell = (k, edit = true, caret = "end", place = placeNear) => {
+    if (!cellEl(k)) ensureMounted(k, false);
     const go = (n) => {
       const el = cellEl(k), t = el && edit ? el.querySelector(".nb-src textarea") : null, tgt = t || (!edit || n >= 12 ? el : null);
       if (!tgt) {                                                        // not there yet: the cell holds the focus meanwhile, never the cell we leave
@@ -784,22 +910,27 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
     };
     go(0);
   };
-  // scroll the notebook to cell K (or the element K() returns): temporarily pins content-visibility:visible on the target cell wrapper
-  // so it measures at true height, then glides smoothly and settles accurately even across long lazy notebooks.
+  // scroll the notebook to cell K (or the element K() returns): mounts the target if virtualized off-screen, then glides smoothly to it.
   const scrollCell = (k, place = placeNear, opts = {}) => {
     const sc = cellsEl.current; if (!sc) return;
     const getEl = typeof k === "function" ? k : () => cellEl(k);
-    const el0 = getEl();
-    const cw = el0 && el0.closest ? el0.closest(".nb-cw") : null;
-    if (cw) cw.classList.add("pin");
-    const unpin = () => { if (cw) cw.classList.remove("pin"); };
-    glide(sc, getEl, place, {
-      ...opts,
-      done: () => { unpin(); opts.done && opts.done(); },
-      onCancel: () => { unpin(); opts.onCancel && opts.onCancel(); },
-    });
+    const run = (tries) => {
+      const el0 = getEl();
+      if (!el0) {
+        if (typeof k === "string" && tries === 0) ensureMounted(k, true);
+        if (tries < 10) requestAnimationFrame(() => run(tries + 1));
+        return;
+      }
+      glide(sc, getEl, place, {
+        ...opts,
+        done: () => { setPinKey((p) => (p === k ? null : p)); opts.done && opts.done(); },
+        onCancel: () => { setPinKey((p) => (p === k ? null : p)); opts.onCancel && opts.onCancel(); },
+      });
+    };
+    run(0);
   };
   const select = (k) => { spyLock.current = null; setSel(k); setMdEdit((m) => (m && m !== k ? null : m)); };
+  const selectEdit = (k, pos) => { caretRef.current = { key: k, pos }; select(k); };
   const focused = (k) => { if (selR.current !== k) select(k); };          // the focus entered a cell (its editor, a control): it is the selected one
   const editMd = (k) => { setSel(k); setMdEdit(k); focusCell(k, true); };
   // the folded headings that hide cell K (its ancestors: each heading before it with a lower level than every heading in between) are opened
@@ -829,6 +960,7 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
     if (opts.follow) { setUserPaused(false); if (!followRunRef.current) setFollowRun(true); }
     if (opts.heading) setMdEdit(null);
     select(k);
+    ensureMounted(k, true);
     if (opts.spyId && onSpy) {
       spyLock.current = { id: opts.spyId, until: Date.now() + 1200, sticky: true };
       lastSpy.current = opts.spyId;
@@ -848,13 +980,14 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
       el.focus({ preventScroll: true });
       scrollCell(targetOf, opts.place || placeTop, {
         done: () => {
+          setPinKey((p) => (p === k ? null : p));
           flashCell(el);
           if (spyLock.current && !spyLock.current.sticky) spyLock.current = null;
         },
-        onCancel: () => { spyLock.current = null; },
+        onCancel: () => { setPinKey((p) => (p === k ? null : p)); spyLock.current = null; },
       });
     };
-    if (unfolded || opts.heading) requestAnimationFrame(() => go(0)); else queueMicrotask(() => go(0));
+    if (unfolded || opts.heading || !cellEl(k)) requestAnimationFrame(() => go(0)); else queueMicrotask(() => go(0));
   };
   // Shift+Enter: run (code), then land on the next visible cell (the editor of a code cell, a text cell as rendered), or a new code cell after the last
   const advance = (k, runIt) => {
@@ -881,12 +1014,42 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
     const r = el.getBoundingClientRect(), v = sc.getBoundingClientRect();
     if (r.top > v.bottom - 56 || r.bottom < v.top + 16) scrollCell(f.targetKey, placeNear, { onCancel: () => { follow.current = null; } });
   };
-  // Scroll-spy + running-cell visibility + manual scroll cancellation (rAF-throttled, passive)
+  // Window update (with hysteresis & anchor capture) + scroll-spy + running-cell visibility (all rAF-throttled, passive)
+  const checkWin = () => {
+    const sc = cellsEl.current, list = visRef.current;
+    if (!sc || list.length <= VIRT_MIN) return;
+    const st = sc.scrollTop, vh = sc.clientHeight || 900, w = winRef.current;
+    const needTop = w.s > 0 && st - w.topPx < OVERSCAN_TOP - WIN_HYST;
+    const needBot = w.e < list.length - 1 && w.botPx - (st + vh) < OVERSCAN_BOT - WIN_HYST;
+    const farOff = st > w.botPx || st + vh < w.topPx;
+    if (!needTop && !needBot && !farOff) return;
+    if (!farOff) {
+      const vTop = sc.getBoundingClientRect().top;
+      const cws = sc.children;
+      anchorRef.current = null;
+      for (let i = 0; i < cws.length; i++) {
+        const el = cws[i], ck = el.dataset && el.dataset.cw;
+        if (!ck) continue;
+        const r = el.getBoundingClientRect();
+        if (r.bottom > vTop + 4) { anchorRef.current = { key: ck, top: r.top - vTop }; break; }
+      }
+    } else {
+      anchorRef.current = null;
+    }
+    const nw = calcWin(list, st, vh);
+    if (nw.s !== w.s || nw.e !== w.e) { winRef.current = nw; setWin(nw); }
+  };
+  const checkWinRef = useRef(checkWin); checkWinRef.current = checkWin;
   const measureScroll = () => {
     const sc = cellsEl.current; if (!sc) return;
+    const rmap = runRef.current, rk = Object.keys(rmap);
+    const tocOn = !!(onSpy && (!isTocOpen || isTocOpen()));
+    if (!rk.length && !tocOn) {
+      setRunPos((p) => (p === "in" ? p : "in"));
+      return;
+    }
     const v = sc.getBoundingClientRect();
     // 1. Running cell viewport position (in / above / below) for RunFollowBar
-    const rmap = runRef.current, rk = Object.keys(rmap);
     if (rk.length) {
       const ak = rk.find((k) => rmap[k] === "run") || rk[0];
       const rel = cellEl(ak);
@@ -894,32 +1057,46 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
         const rr = rel.getBoundingClientRect();
         const pos = rr.bottom < v.top + 16 ? "above" : rr.top > v.bottom - 16 ? "below" : "in";
         setRunPos((p) => (p === pos ? p : pos));
+      } else {
+        const y = cellOffset(ak);
+        const pos = y < sc.scrollTop ? "above" : y > sc.scrollTop + sc.clientHeight ? "below" : "in";
+        setRunPos((p) => (p === pos ? p : pos));
       }
     } else {
       setRunPos((p) => (p === "in" ? p : "in"));
     }
-    // 2. TOC scroll-spy: active heading at the top reading line
-    if (!onSpy) return;
+    // 2. TOC scroll-spy: active heading at the top reading line (only when Contents panel is open; arithmetic for unmounted cells)
+    if (!tocOn) return;
     if (spyLock.current && (spyLock.current.sticky || Date.now() < spyLock.current.until)) return;
     const items = outlineRef.current;
     if (!items.length) { if (lastSpy.current) { lastSpy.current = ""; onSpy(path, ""); } return; }
-    const cutoff = v.top + 72, hid = hiddenRef.current;
-    const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight <= 6;
+    const cutoff = v.top + 72, hid = hiddenRef.current, st = sc.scrollTop;
+    const atBottom = sc.scrollHeight - st - sc.clientHeight <= 6;
+    const offMap = new Map();
+    let accY = 0;
+    for (const item of visRef.current) { offMap.set(item.c.key, accY); accY += heightOf(item.c); }
     let best = "";
     for (let i = 0; i < items.length; i++) {
       const h = items[i];
       if (hid[h.key]) continue;
-      const el = cellEl(h.key); if (!el) continue;
-      let tgt = el;
-      if (h.hIdx > 0) {
-        const hs = el.querySelectorAll(".nb-md h1,.nb-md h2,.nb-md h3,.nb-md h4,.nb-md h5,.nb-md h6");
-        if (hs[h.hIdx]) tgt = hs[h.hIdx];
+      let top;
+      const el = cellEl(h.key);
+      if (el) {
+        let tgt = el;
+        if (h.hIdx > 0) {
+          const hs = el.querySelectorAll(".nb-md h1,.nb-md h2,.nb-md h3,.nb-md h4,.nb-md h5,.nb-md h6");
+          if (hs[h.hIdx]) tgt = hs[h.hIdx];
+        }
+        top = tgt.getBoundingClientRect().top;
+      } else {
+        const off = offMap.get(h.key);
+        if (off == null) continue;
+        top = v.top + (off - st);
       }
-      const top = tgt.getBoundingClientRect().top;
       if (top <= cutoff || (atBottom && top < v.bottom - 12)) best = h.id;
       else if (best || top > v.bottom) break;
     }
-    if (!best && sc.scrollTop <= 12) {
+    if (!best && st <= 12) {
       const first = items.find((h) => !hid[h.key]);
       if (first) best = first.id;
     }
@@ -930,7 +1107,9 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   useEffect(() => {
     const sc = cellsEl.current; if (!sc) return;
     let raf = 0;
-    const onScroll = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; measureScrollRef.current(); }); };
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(() => { raf = 0; checkWinRef.current(); measureScrollRef.current(); });
+    };
     const onUserScroll = () => {
       follow.current = null;
       spyLock.current = null;
@@ -1025,7 +1204,7 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
   };
   const cellInfo = (k) => { const c = cellsRef.current.find((x) => x.key === k); return c ? { type: sqlOf(c) ? "SQL" : c.type === "markdown" ? "text" : c.type, head: (c.src.split("\n").find((l) => l.trim()) || "(empty)").trim().slice(0, 60) } : null; };
   const kstate = () => kName0() + " · " + ({ idle: "idle", busy: "busy", starting: "starting", dead: "offline" }[kern.k.state] || kern.k.state);
-  fx.current = { histOf, upd, insert, move, remove, retype, setSql, runCell, interrupt, setSel, select, focused, editMd, setMdEdit, toggleFold, foldAll, setFollowRun, jumpTo, setAiOpen, setAi, openCtx, aiApply, ctxFor, wordsFor, key, kern, post,
+  fx.current = { histOf, upd, insert, move, remove, retype, setSql, runCell, interrupt, setSel, select, selectEdit, takeCaret, focused, editMd, setMdEdit, toggleFold, foldAll, setFollowRun, jumpTo, setAiOpen, setAi, openCtx, aiApply, ctxFor, wordsFor, key, kern, post,
     sel, idMap, keyOf, numOf, chatCtx, chatApply, cellInfo, kstate };
   const chatNb = useMemo(() => ({ ctx: (f) => fx.current.chatCtx(f), kid: () => fx.current.kern.live().kid || "", focusId: () => (fx.current.sel ? fx.current.idMap().get(fx.current.sel) || "" : ""),
     apply: (a) => fx.current.chatApply(a), numOf: (id) => fx.current.numOf(id), idOf: (k) => fx.current.idMap().get(k) || "", show: (id) => { const k = fx.current.keyOf(id); if (k) fx.current.jumpTo(k); },
@@ -1044,6 +1223,65 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
     return { by, info };
   }, [cells, run]);
   hiddenRef.current = folds.by;
+  const visList = useMemo(() => {
+    const out = [];
+    (cells || []).forEach((c, origIdx) => { if (!folds.by[c.key]) out.push({ c, origIdx }); });
+    return out;
+  }, [cells, folds]);
+  visRef.current = visList;
+  const cellByKeyRef = useRef(new Map());
+  cellByKeyRef.current = useMemo(() => new Map((cells || []).map((c) => [c.key, c])), [cells]);
+  // record real heights of mounted cells + pixel-lock scroll anchor when the virtual window shifts upward/downward
+  useLayoutEffect(() => {
+    const sc = cellsEl.current, list = visRef.current;
+    if (!sc || !list.length) return;
+    const byKey = cellByKeyRef.current, kids = sc.children;
+    for (let i = 0; i < kids.length; i++) {
+      const el = kids[i], ck = el.dataset && el.dataset.cw;
+      if (!ck) continue;
+      const c = byKey.get(ck);
+      if (c) recordH(c, el.offsetHeight);
+    }
+    if (anchorRef.current) {
+      const a = anchorRef.current; anchorRef.current = null;
+      const el = sc.querySelector('[data-cw="' + escAttr(a.key) + '"]');
+      if (el) {
+        const delta = (el.getBoundingClientRect().top - sc.getBoundingClientRect().top) - a.top;
+        if (Math.abs(delta) >= 1) sc.scrollTop += delta;
+      }
+    }
+    if (list.length > VIRT_MIN) {
+      const w = winRef.current, s = Math.max(0, Math.min(w.s, list.length - 1)), e = Math.max(s, Math.min(w.e, list.length - 1));
+      let y = 0, topPx = 0, botPx = 0;
+      for (let k = 0; k < list.length; k++) {
+        if (k === s) topPx = y;
+        y += heightOf(list[k].c);
+        if (k === e) { botPx = y; break; }
+      }
+      w.topPx = topPx; w.botPx = botPx || y;
+    }
+  }, [win, visList.length, pinKey]);
+  // single shared ResizeObserver for mounted cells: silently updates heightsRef when code lines or outputs grow/shrink
+  useEffect(() => {
+    const sc = cellsEl.current;
+    if (!sc || typeof ResizeObserver === "undefined" || visList.length <= VIRT_MIN) return;
+    if (!cellRo.current) {
+      cellRo.current = new ResizeObserver((entries) => {
+        const byKey = cellByKeyRef.current;
+        for (const en of entries) {
+          const ck = en.target.dataset && en.target.dataset.cw;
+          const c = ck && byKey.get(ck);
+          if (c) recordH(c, en.target.offsetHeight);
+        }
+      });
+    }
+    const ro = cellRo.current;
+    ro.disconnect();
+    const kids = sc.children;
+    for (let i = 0; i < kids.length; i++) { if (kids[i].dataset && kids[i].dataset.cw) ro.observe(kids[i]); }
+    return () => ro.disconnect();
+  }, [win, visList.length > VIRT_MIN]);
+  useEffect(() => () => { if (cellRo.current) { cellRo.current.disconnect(); cellRo.current = null; } }, []);
   useEffect(() => { if (sel && folds.by[sel]) setSel(folds.by[sel]); }, [folds]);   // the selected cell was folded away: its heading takes the selection
   if (err) return html`<div class="empty"><div>${Ic("alert", 24)}<div>${err}</div></div></div>`;
   if (!cells) return html`<div class="empty"><div class="shine">Opening…</div></div>`;
@@ -1098,8 +1336,31 @@ function Notebook({ server, path, post, api, conns, settings, models, dirtyRef, 
       <button class="btn sm" disabled=${!matches.length} onClick=${replaceOne}>Replace</button><button class="btn sm" disabled=${!matches.length} onClick=${replaceAll}>Replace all</button>
       <span class="grow"></span><button class="ibtn sm" title="Close (Esc)" aria-label="Close find" onClick=${closeFind}>${Ic("x", 14)}</button></div>`}
     <div class=${"nbj-body" + (chat && dock ? " docked" : "")}><div class="nbj-canvas"><div class="nb-cells" ref=${cellsEl} onKeyDown=${cmdKey}>${!cells.length ? html`<div class="nbj-emptynb"><p class="mute">This notebook has no cells yet.</p><div class="nb-add"><button type="button" onClick=${() => insert(0, "code", true)}>${Ic("plus", 12)} Code</button><button type="button" onClick=${() => insert(0, "markdown")}>${Ic("plus", 12)} Text</button><button type="button" onClick=${() => insert(0, "sql", true)}>${Ic("plus", 12)} SQL</button></div></div>`
-      : cells.map((c, i) => { if (folds.by[c.key]) return null; const f = folds.info[c.key];
-        return html`<${Cell} key=${c.key} c=${c} i=${i} last=${i === cells.length - 1} sel=${sel === c.key} edit=${mdEdit === c.key} fold=${f ? (f.on ? "c:" + f.n + ":" + f.r : "o") : ""} rs=${run[c.key] || ""} aiOpen=${aiOpen === c.key} marks=${marksOf(c.key)} lang=${lang} kOk=${kOk} sugg=${sugg} conns=${conns} fx=${fx}/>`; })}</div>
+      : (() => {
+          const mkCell = (c, i) => {
+            const f = folds.info[c.key];
+            return html`<${Cell} key=${c.key} c=${c} i=${i} last=${i === cells.length - 1} sel=${sel === c.key} edit=${mdEdit === c.key} fold=${f ? (f.on ? "c:" + f.n + ":" + f.r : "o") : ""} rs=${run[c.key] || ""} aiOpen=${aiOpen === c.key} marks=${marksOf(c.key)} lang=${lang} kOk=${kOk} sugg=${sugg} conns=${conns} fx=${fx}/>`;
+          };
+          const n = visList.length;
+          if (n <= VIRT_MIN) return visList.map(({ c, origIdx }) => mkCell(c, origIdx));
+          const s0 = Math.max(0, Math.min(win.s, n - 1)), e0 = Math.max(s0, Math.min(win.e, n - 1));
+          const out = []; let spH = 0, spStart = -1;
+          const flushSp = (endIdx) => {
+            if (spH > 0) {
+              const sk = spStart === 0 ? "sp-top" : endIdx === n ? "sp-bot" : "sp-m-" + spStart;
+              out.push(html`<div key=${sk} class="nb-sp" style=${"height:" + Math.round(spH) + "px"} aria-hidden="true"></div>`);
+            }
+            spH = 0; spStart = -1;
+          };
+          for (let k = 0; k < n; k++) {
+            const { c, origIdx } = visList[k];
+            const keep = (k >= s0 && k <= e0) || c.key === sel || !!run[c.key] || c.key === aiOpen || c.key === pinKey;
+            if (keep) { flushSp(k); out.push(mkCell(c, origIdx)); }
+            else { if (spStart < 0) spStart = k; spH += heightOf(c); }
+          }
+          flushSp(n);
+          return out;
+        })()}</div>
       <${RunFollowBar} run=${run} runQueue=${runQueue} cells=${cells} followRun=${followRun} userPaused=${userPaused} runPos=${runPos}
         onFollow=${(k) => jumpTo(k, { follow: true, place: placeRun })} onPause=${() => setUserPaused(true)} onInterrupt=${interrupt}/></div>
       ${chat && html`<${NbChat} server=${server} path=${path} post=${post} nb=${chatNb} sel=${sel} run=${run} dock=${dock} setDock=${setDock} close=${() => openChat(false)}/>`}</div>
@@ -1200,7 +1461,8 @@ function RemoteTerm({ server, name, post, api, active, gone }) {
   }, [server, name]);
   const tool = (label, title, f) => html`<button type="button" class="btn sm ghost" title=${title} onMouseDown=${(e) => e.preventDefault()} onClick=${f}>${label}</button>`;
   return html`<div class="nbj-termw">${msg && html`<div class=${"row nbj-termh" + (dead ? " bad" : "")}>${dead ? Ic("alert", 13) : html`<i class="spin"></i>`}<span class="small grow">${msg}</span>${dead && html`<button class="btn sm" onClick=${gone}>Close tab</button>`}</div>`}
-    <div class="nbj-termbar"><span class="small mute grow">${hint || "→ accepts grey text · Ctrl+Space history · # describe a command, AI writes it"}</span>
+    <div class="nbj-termbar"><span class="small mute grow">${hint || "↑↓ history · Ctrl+Space browse · → accepts grey text · # describe a command"}</span>
+      ${tool("History", "Browse command history (↑↓ or Ctrl+Space)", () => wt.current && wt.current.history())}
       ${tool("Copy", "Copy the selection (" + (isMacJ ? "⌘C" : "Ctrl+Shift+C") + ")", () => { if (wt.current && !wt.current.copy()) note("Select text first"); else note("Copied"); })}
       ${tool("Paste", "Paste from the clipboard (" + (isMacJ ? "⌘V" : "Ctrl+V") + ")", () => wt.current && wt.current.paste())}
       ${tool("Clear", "Clear the screen" + (isMacJ ? " (⌘K)" : ""), () => { if (tr.current) { tr.current.clear(); tr.current.focus(); } })}
@@ -1333,7 +1595,7 @@ function TableOfContents({ path, heads, st, spyId, api }) {
 const shallow = (a, b) => { for (const k in a) if (a[k] !== b[k]) return false; for (const k in b) if (!(k in a)) return false; return true; };
 const TabBody = memo(function TabBody({ p, active, sid, post, api, conns, settings, models, dirtyRef, hooks }) {
   return termOf(p) ? html`<${RemoteTerm} server=${sid} name=${termOf(p)} post=${post} api=${api} active=${active} gone=${() => hooks.gone(p)}/>`
-    : p.endsWith(".ipynb") ? html`<${Notebook} server=${sid} path=${p} post=${post} api=${api} conns=${conns} settings=${settings} models=${models} dirtyRef=${dirtyRef} onExpose=${hooks.expose} onOutline=${hooks.onOutline} onFileMenu=${hooks.fileMenu} onRunState=${hooks.onRunState} onSpy=${hooks.onSpy} regApi=${hooks.regApi}/>`
+    : p.endsWith(".ipynb") ? html`<${Notebook} server=${sid} path=${p} post=${post} api=${api} conns=${conns} settings=${settings} models=${models} dirtyRef=${dirtyRef} onExpose=${hooks.expose} onOutline=${hooks.onOutline} onFileMenu=${hooks.fileMenu} onRunState=${hooks.onRunState} onSpy=${hooks.onSpy} isTocOpen=${hooks.isTocOpen} regApi=${hooks.regApi}/>`
     : html`<${FileView} server=${sid} path=${p} post=${post} dirtyRef=${dirtyRef} onFileMenu=${hooks.fileMenu} settings=${settings}/>`;
 }, shallow);
 
@@ -1355,7 +1617,7 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
   }, [sid]);
   useEffect(() => { LS.set("lay_" + sid, lay); }, [lay, sid]);
   useEffect(() => { LS.set("exp_" + sid, exp); LS.set("dir_" + sid, dir); }, [exp, dir, sid]);
-  useEffect(() => { LS.set("panel", panel); }, [panel]);
+  useEffect(() => { LS.set("panel", panel); if (panel === "outline") requestAnimationFrame(() => apis.current[cur] && apis.current[cur].syncSpy && apis.current[cur].syncSpy()); }, [panel, cur]);
   const up = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
   const toggle = (x) => { setDir(x.path); if (exp.includes(x.path)) setExp(exp.filter((e) => e !== x.path)); else { setExp([...exp, x.path]); if (!kids[x.path]) loadDir(x.path); } };
   const open = (p, pane) => { L((l) => openLay(l, p, pane)); if (!termOf(p)) setDir(up(p)); };
@@ -1550,8 +1812,18 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
   const flat = q.trim() ? Object.values(kids).flat().filter((x) => x.name.toLowerCase().includes(q.toLowerCase())) : null;
   const rail = (id, icon, label, on, f) => html`<button class=${"nbj-rb" + (on ? " on" : "")} title=${label} aria-label=${label} aria-pressed=${on} onClick=${f}>${Ic(icon, 20)}</button>`;
   const filesOpen = panel === "files", outOpen = panel === "outline", setOpenP = panel === "settings", runOpen = panel === "running", anyPanel = filesOpen || outOpen || setOpenP || runOpen, heads = outline[cur] || [];
+  const tocOpenRef = useRef(outOpen); tocOpenRef.current = outOpen;
+  const nbstRef = useRef({});
   const onOutline = useCallback((p, l) => setOutline((o) => (JSON.stringify(o[p]) === JSON.stringify(l) ? o : { ...o, [p]: l })), []);
-  const onRunState = useCallback((p, run, sel, followRun) => setNbst((o) => (o[p] && o[p].run === run && o[p].sel === sel && o[p].followRun === followRun ? o : { ...o, [p]: { run, sel, followRun } })), []);
+  const onRunState = useCallback((p, run, sel, followRun) => {
+    const prev = nbstRef.current[p];
+    const wasBusy = !!(prev && Object.values(prev.run || {}).includes("run"));
+    const nowBusy = Object.values(run || {}).includes("run");
+    nbstRef.current[p] = { run, sel, followRun };
+    if (tocOpenRef.current || wasBusy !== nowBusy) {
+      setNbst((o) => (o[p] && o[p].run === run && o[p].sel === sel && o[p].followRun === followRun ? o : { ...o, [p]: { run, sel, followRun } }));
+    }
+  }, []);
   const onSpy = useCallback((p, id) => setSpy((o) => (o[p] === id ? o : { ...o, [p]: id })), []);
   const regApi = useCallback((p, a) => { if (a) apis.current[p] = a; else delete apis.current[p]; }, []);
   // ---- panes: drag a tab (or a file from the list) onto a tab bar to move it there, onto a pane's edge to split, onto its middle to move it into it
@@ -1592,7 +1864,7 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
   };
   // the tab contents only re-render when their own props change: dragging a tab, a drop highlight or a split resize re-rendered every open notebook
   const hk = useRef({}); hk.current.dropTab = dropTab; hk.current.expose = expose;
-  const hooks = useMemo(() => ({ onOutline, fileMenu, onRunState, onSpy, regApi, gone: (p) => hk.current.dropTab(p), expose: (p) => hk.current.expose(p) }), []);
+  const hooks = useMemo(() => ({ onOutline, fileMenu, onRunState, onSpy, regApi, isTocOpen: () => tocOpenRef.current, gone: (p) => hk.current.dropTab(p), expose: (p) => hk.current.expose(p) }), []);
   const content = (p, active) => html`<${TabBody} p=${p} active=${active} sid=${sid} post=${post} api=${api} conns=${conns} settings=${settings} models=${models} dirtyRef=${dref(p)} hooks=${hooks}/>`;
   const [pw, setPw] = useState(() => LS.get("pw", 280));                // side panel width (drag the gap next to it)
   const dragPanel = (e) => { const w0 = pw; let w = w0; drag(e, "x", (dx) => setPw((w = Math.max(200, Math.min(Math.min(720, innerWidth * 0.55), w0 + dx)))), () => LS.set("pw", Math.round(w))); };
@@ -1628,7 +1900,7 @@ function Workspace({ server, servers, conns, settings, models, post, api, go, us
         })()}
         <button class="ibtn sm" title="Close panel" aria-label="Close panel" onClick=${() => setPanel("")}>${Ic("x", 14)}</button></div>
       ${!cur.endsWith(".ipynb") ? html`<div class="nbj-toc-empty">${Ic("book", 18)}<div>No notebook active</div><p class="mute small">Open a notebook to browse its sections.</p></div>`
-        : html`<${TableOfContents} path=${cur} heads=${heads} st=${nbst[cur]} spyId=${spy[cur] || ""} api=${apis.current[cur]}/>`}</aside>`}
+        : html`<${TableOfContents} path=${cur} heads=${heads} st=${nbstRef.current[cur] || nbst[cur]} spyId=${spy[cur] || ""} api=${apis.current[cur]}/>`}</aside>`}
     ${setOpenP && html`<aside class="nbj-panel" aria-label="Settings">
       <div class="nbj-ph"><b>Settings</b><span class="grow"></span><button class="ibtn sm" title="Close panel" aria-label="Close panel" onClick=${() => setPanel("")}>${Ic("x", 14)}</button></div>
       <div class="nbj-list nbj-setbody">
@@ -1663,7 +1935,7 @@ function useJob(api, onDone) {
 }
 
 function ServerForm({ init, post, api, close, saved, onOpen, onDelete, reload }) {
-  const [f, setF] = useState(() => ({ kind: "hub", name: "", url: "", user: "", token: "", verify: true, kernel: "", env: "jupyter", root: "", ...init })), [busy, setBusy] = useState(false), [test, setTest] = useState(null);
+  const [f, setF] = useState(() => ({ kind: "hub", name: "", url: "", user: "", token: "", verify: true, kernel: "", env: "jupyter", root: "", ...init })), [busy, setBusy] = useState(false), [test, setTest] = useState(null), [pick, setPick] = useState(false);
   const set = (k) => (e) => setF((x) => ({ ...x, [k]: e.target ? e.target.value : e })), [note, setNote] = useState(null);
   // Whatever was pasted from the browser bar (…/user/name/lab?token=…) becomes the real server address, user and token
   const tidy = async (raw) => {
@@ -1687,7 +1959,8 @@ function ServerForm({ init, post, api, close, saved, onOpen, onDelete, reload })
       ${f.kind === "hub" && html`${addr("JupyterHub address", "https://hub.example.com")}<div class="sq-grid2">${field("Your user name", "user", "alice")}
         ${field("API token" + (f.has_secret && !f.token ? " (saved: leave blank to keep)" : ""), "token", "", "password", "Hub > Token > Request new API token.")}</div>`}
       ${f.kind === "server" && html`${addr("Server address", "https://host/user/you/lab   or   http://localhost:8888")}${field("Token" + (f.has_secret && !f.token ? " (saved: leave blank to keep)" : ""), "token", "", "password", "From the URL Jupyter prints on start (?token=…), or leave blank when the server has none.")}`}
-      ${local && html`<div class="sq-grid2">${field("Python environment", "env", "jupyter", "text", "Created and filled by Set up.")}${field("Notebook folder (optional)", "root", "~/notebooks")}</div>`}
+      ${local && html`<div class="sq-grid2">${field("Python environment", "env", "jupyter", "text", "Created and filled by Set up.")}<label class="sq-f"><span>Notebook folder (optional)</span><div class="row" style="gap:6px"><input class="grow" type="text" value=${f.root} placeholder="~/notebooks" onInput=${set("root")} autocomplete="off"/><button class="btn" type="button" onClick=${() => setPick(true)}>${Ic("folder", 14)} Browse…</button></div></label></div>`}
+      ${pick && html`<${FileBrowser} api=${api} post=${post} dirs=${true} title="Choose a notebook folder" start=${f.root} onPick=${(p) => { setPick(false); setF((x) => ({ ...x, root: p })); }} close=${() => setPick(false)}/>`}
       ${note && !local && html`<div class="sq-test ok">${Ic("check", 15)} <span>Using <code>${note.url}</code>${note.user ? html` · user <b>${note.user}</b>` : ""}${note.token ? " · token taken from the address" : ""}.${tokenUrl && !note.token && !f.token && !f.has_secret ? html` A JupyterHub server needs an API token: <a href=${tokenUrl} target="_blank" rel="noopener">create one</a>.` : ""}</span></div>`}</div>
     ${!local && html`<div class="ms-sec"><h4>Security</h4><div class="row sq-ro"><${Switch} on=${f.verify} onChange=${(v) => setF((x) => ({ ...x, verify: v }))} label="Verify TLS"/><div><b>Verify the TLS certificate</b><div class="mute small">Turn off only for a self-signed server you trust.</div></div></div></div>`}
     ${local && f.id && html`<div class="ms-sec"><h4>Install and run</h4><${LocalCard} s=${f} post=${post} api=${api} reload=${reload}/></div>`}

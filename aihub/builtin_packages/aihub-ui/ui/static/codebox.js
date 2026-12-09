@@ -43,10 +43,15 @@ const revealCaret = (ta, v, pos, nowrap) => {
   if (nowrap && (x < 40 || x > sc.clientWidth - 40)) sc.scrollLeft = Math.max(0, sc.scrollLeft + x - sc.clientWidth / 3);
 };
 
-export function CodeBox({ value, onChange, lang, onKey, suggest, delay, autofocus, label, words, complete, intel, marks, onAi, placeholder, nowrap, signature, hist, find }) {
+const SYNC_HL = 4500;
+export function CodeBox({ value, onChange, lang, onKey, suggest, delay, autofocus, initCaret, label, words, complete, intel, marks, onAi, placeholder, nowrap, signature, hist, find }) {
   const h = useHl(), ta = useRef(), tm = useRef(), cm = useRef(), tick = useRef(0), cur = useRef(value), [ghost, setGhostS] = useState({ at: 0, text: "" }), [pop, setPopS] = useState(null), [tip, setTip] = useState(null), sigs = useRef(new Map());
   const gh = useRef(ghost), pp = useRef(null), setGhost = (g) => { gh.current = g; setGhostS(g); }, setPop = (x) => { pp.current = x; setPopS(x); };
-  useEffect(() => { if (autofocus && ta.current) ta.current.focus(); }, []);
+  useLayoutEffect(() => {
+    if (!autofocus || !ta.current) return;
+    ta.current.focus({ preventScroll: true });
+    if (initCaret != null) { const p = Math.min(ta.current.value.length, Math.max(0, initCaret)); ta.current.setSelectionRange(p, p); }
+  }, []);
   useEffect(() => () => { clearTimeout(tm.current); clearTimeout(cm.current); }, []);
   cur.current = value;
 
@@ -113,15 +118,28 @@ export function CodeBox({ value, onChange, lang, onKey, suggest, delay, autofocu
     fJump.current = false;
     const m = ta.current && ta.current.parentElement.querySelector(".nbj-marks mark.on");
     if (m) m.scrollIntoView({ block: "nearest", inline: "nearest" });
-  });
-  const allMarks = fo ? fm.m.map(([a, b], k) => [a, b, k === fCur]) : marks;
+  }, [fo, fCur]);
+  const allMarks = useMemo(() => (fo ? fm.m.map(([a, b], k) => [a, b, k === fCur]) : marks), [fo, fm.m, fCur, marks]);
 
+  // large cells (>4.5 KB) debounce highlight.js while typing so every keystroke stays < 1 ms (plain escaped text has identical layout)
+  const big = value.length > SYNC_HL && !ghost.text;
+  const [slow, setSlow] = useState(() => (value.length > SYNC_HL ? { v: value, l: lang, h, out: colorize(h, lang, value) } : { v: null, l: "", h: null, out: "" }));
+  useEffect(() => {
+    if (!big) return;
+    if (slow.v === value && slow.l === lang && slow.h === h) return;
+    const id = setTimeout(() => setSlow({ v: value, l: lang, h, out: colorize(h, lang, value) }), 110);
+    return () => clearTimeout(id);
+  }, [big, value, lang, h]);
   const hl = useMemo(() => {
     const g = ghost.text ? '<span class="nbj-ghost">' + esc(ghost.text) + "</span>" : "";
-    if (!g || ghost.at >= value.length) return colorize(h, lang, value) + g;
+    if (!g) {
+      if (!big) return colorize(h, lang, value);
+      return slow.v === value && slow.l === lang && slow.h === h ? slow.out : esc(value);
+    }
+    if (ghost.at >= value.length) return colorize(h, lang, value) + g;
     return colorize(h, lang, value.slice(0, ghost.at)) + g + colorize(h, lang, value.slice(ghost.at));
-  }, [h, lang, value, ghost]);
-  const mk = useMemo(() => { if (!allMarks || !allMarks.length) return ""; let o = "", at = 0; for (const [a, b, on] of allMarks) { if (a < at || b > value.length) continue; o += esc(value.slice(at, a)) + "<mark" + (on ? ' class="on"' : "") + ">" + esc(value.slice(a, b)) + "</mark>"; at = b; } return o + esc(value.slice(at)) + "\n"; }, [JSON.stringify(allMarks), value]);
+  }, [h, lang, value, ghost, big, slow]);
+  const mk = useMemo(() => { if (!allMarks || !allMarks.length) return ""; let o = "", at = 0; for (const [a, b, on] of allMarks) { if (a < at || b > value.length) continue; o += esc(value.slice(at, a)) + "<mark" + (on ? ' class="on"' : "") + ">" + esc(value.slice(a, b)) + "</mark>"; at = b; } return o + esc(value.slice(at)) + "\n"; }, [allMarks, value]);
   const localItems = (before) => {                           // names used in this notebook that start with the word being typed (not after a dot: that is the kernel's job)
     const m = WORD.exec(before); if (!m || !words || m[0].length < 1 || before[before.length - m[0].length - 1] === ".") return null;
     const w = m[0], out = [], lw = w.toLowerCase();

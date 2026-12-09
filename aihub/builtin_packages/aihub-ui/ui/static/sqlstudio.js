@@ -9,6 +9,7 @@ import { CodeBox } from "./codebox.js";
 import { sqlComplete, sqlSignature, SQL_WORDS, forgetSchema } from "./sqlintel.js";
 import { DataView } from "./dataviz.js";
 import { ImportDialog } from "./sqlimport.js";
+import { SqlChat } from "./sqlchat.js";
 export { drag };
 
 const LS = { get(k, d) { try { const v = localStorage.getItem("sqls_" + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem("sqls_" + k, JSON.stringify(v)); } catch (e) { /* private mode */ } } };
@@ -301,6 +302,7 @@ function QueryPane({ t, conns, post, api, res, busy, fx, hist, rootRef }) {
   return html`<div class="sq-bar"><select class="sq-conn" value=${t.conn} onChange=${(e) => patch({ conn: e.target.value })} aria-label="Connection"><option value="">Select a connection…</option>${conns.map((c) => html`<option value=${c.id}>${c.name}${c.readonly ? " (read-only)" : ""}</option>`)}</select>
       ${busy ? html`<button class="btn bad" onClick=${() => F.stopT(t.id)}>${Ic("stop", 12)} Stop</button>` : html`<button class="btn acc" disabled=${!conn} onClick=${() => run()}>${Ic("play", 13)} Run <kbd>⌘↵</kbd></button>`}
       <span class="mute small">${num(F.limit)} rows max</span><span class="grow"></span>
+      <button class=${"btn sm nbj-chatbtn" + (F.chat ? " on" : "")} title="Data Studio chat: works on your tabs and database, keeps its history" aria-pressed=${F.chat} onClick=${() => F.openChat(!F.chat)}>${Ic("sparkles", 13)} Chat</button>
       <button class="btn sm" disabled=${!conn} title="Import a CSV, JSON or Excel file into a table" onClick=${() => F.setImp(true)}>${Ic("upload", 13)} Import</button>
       <button class="btn sm" title="Add a :parameter to the query" onClick=${() => F.addParamT(t)}>${Ic("sliders", 13)} Parameter</button>
       <button class="btn sm" title="Save as a SQL file (parameters, connection) that a work node can run" onClick=${() => F.saveFileT(t)}>${Ic("save", 13)} Save${t.file ? "" : " as file"}</button>
@@ -331,6 +333,13 @@ function Studio({ conns, post, api, envs, go, init }) {
   const lay = useMemo(() => fixLay(layS, tabs), [layS, tabs]), tabsRef = useRef(tabs); tabsRef.current = tabs;
   const L = (f) => setLayS((l) => { const b = fixLay(l, tabsRef.current); return normLay(f(b) || b); });
   const [results, setResults] = useState({}), [running, setRunning] = useState({}), [limit, setLimit] = useState(LS.get("limit", 1000)), [hist, setHist] = useState(() => LS.get("hist", []));
+  const [chat, setChat] = useState(() => !!LS.get("chat", false)), [dock, setDockS] = useState(() => !!LS.get("chatdock", true));
+  const openChat = (on) => { setChat(on); LS.set("chat", on); };
+  const setDock = (v) => { setDockS(v); LS.set("chatdock", v); };
+  const resultsRef = useRef(results); resultsRef.current = results;
+  const runningRef = useRef(running); runningRef.current = running;
+  const connsRef = useRef(conns); connsRef.current = conns;
+  const limitRef = useRef(limit); limitRef.current = limit;
   const [files, setFiles] = useState([]), [panel, setPanelS] = useState(() => LS.get("panel", "schema")), setPanel = (v) => { setPanelS(v); LS.set("panel", v); };
   const [imp, setImp] = useState(false), [bump, setBump] = useState(0), pendingRun = useRef("");   // import dialog, tree refresh, query to run once its new tab is current
   const [pw, setPw] = useState(() => LS.get("pw", 280)), [eh, setEhS] = useState(() => LS.get("eh", 0)), mainRef = useRef(), rootRef = useRef(), hists = useRef({});   // side panel width, editor height (0 = default)
@@ -340,6 +349,7 @@ function Studio({ conns, post, api, envs, go, init }) {
   useEffect(() => { loadFiles(); }, []);
   const runId = useRef({}), scope = useRef({});
   const tab = tabs.find((t) => t.id === lay.panes[lay.act].cur) || tabs[0];
+  const tabRef = useRef(tab); tabRef.current = tab;
   useEffect(() => { const w = setTimeout(() => LS.set("tabs", tabs.map((t) => ({ id: t.id, name: t.name, sql: t.sql, conn: t.conn, params: t.params || {}, file: t.file || "", viz: t.viz || undefined }))), 400); return () => clearTimeout(w); }, [tabs]);       // not on every keystroke
   const layKey = JSON.stringify(lay);
   useEffect(() => { LS.set("lay", lay); LS.set("cur", tab.id); }, [layKey, tab.id]);
@@ -368,17 +378,26 @@ function Studio({ conns, post, api, envs, go, init }) {
     setTabs((ts) => ts.filter((t) => t.id !== id)); delete hists.current[id];
   };
   const insert = (txt) => patch({ sql: tab.sql + (tab.sql && !/\s$/.test(tab.sql) ? " " : "") + txt });
-  const runT = guard(async (t, sel) => {
-    const sql = (sel != null ? sel : t.sql).trim(), id = t.id, c = conns.find((x) => x.id === t.conn);
-    if (!c) return toast("Pick a connection first");
-    if (!sql) return toast("Write a statement first");
+  const execT = async (t, sel, opts = {}) => {
+    const sql = (sel != null ? sel : t.sql).trim(), id = t.id, c = connsRef.current.find((x) => x.id === t.conn);
+    if (!c) { if (!opts.silent) toast("Pick a connection first"); return { ok: false, error: "Pick a connection first" }; }
+    if (!sql) { if (!opts.silent) toast("Write a statement first"); return { ok: false, error: "Write a statement first" }; }
     const rid = uid(); runId.current[id] = rid; setRunning((r) => ({ ...r, [id]: true })); setResults((r) => ({ ...r, [id]: null }));
     setHist((h) => { const n = [{ sql, conn: c.id, name: c.name, at: Date.now() }, ...h.filter((x) => x.sql !== sql)].slice(0, 60); LS.set("hist", n); return n; });
     const params = {}; for (const n of paramNames(sel != null ? sel : t.sql)) params[n] = (t.params || {})[n] ?? "";
-    try { const r = await post("sql/run", { id: c.id, sql, limit, run: rid, params, ...(scope.current[c.id] || {}) }); setResults((x) => ({ ...x, [id]: r })); }
-    catch (e) { setResults((x) => ({ ...x, [id]: { ok: false, error: e.message } })); }
-    finally { setRunning((r) => ({ ...r, [id]: false })); }
-  });
+    try {
+      const r = await post("sql/run", { id: c.id, sql, limit: limitRef.current, run: rid, params, readonly: !!opts.readonly, ...(scope.current[c.id] || {}) });
+      resultsRef.current = { ...resultsRef.current, [id]: r };
+      setResults((x) => ({ ...x, [id]: r }));
+      return r;
+    } catch (e) {
+      const r = { ok: false, error: e.message };
+      resultsRef.current = { ...resultsRef.current, [id]: r };
+      setResults((x) => ({ ...x, [id]: r }));
+      return r;
+    } finally { setRunning((r) => ({ ...r, [id]: false })); }
+  };
+  const runT = guard((t, sel) => execT(t, sel));
   const run = (sel) => runT(tab, sel);
   useEffect(() => { const q = pendingRun.current; if (q && tab.sql === q) { pendingRun.current = ""; run(q); } }, [tab.id]);
   // Save = a named SQL file with its connection and parameter values as defaults; the "SQL file" work node runs it and may override the parameters
@@ -411,8 +430,77 @@ function Studio({ conns, post, api, envs, go, init }) {
     const q = mongo ? "db." + (/^[A-Za-z_]\w*$/.test(t.name) ? t.name : 'getCollection("' + t.name + '")') + ".find({}).limit(100)" : "select * from " + nm + " limit 100";
     patch({ sql: q }); setTimeout(() => run(q), 0);
   };
+  // ---- what the chat window sees and does: open tabs, active tab's SQL + results, applying and running blocks
+  const resolveConnId = (ref) => {
+    const s = String(ref || "").trim(); if (!s) return "";
+    const low = s.toLowerCase(), cs = connsRef.current;
+    const hit = cs.find((c) => c.id === s) || cs.find((c) => c.name.toLowerCase() === low) || cs.find((c) => c.name.toLowerCase().startsWith(low));
+    return hit ? hit.id : "";
+  };
+  const resolveTabId = (ref) => {
+    const s = String(ref || "").trim().replace(/^#/, "");
+    if (!s || s === "current" || s === "active") return tabRef.current ? tabRef.current.id : "";
+    const ts = tabsRef.current;
+    if (/^\d+$/.test(s)) { const t0 = ts[+s - 1]; return t0 ? t0.id : ""; }
+    const low = s.toLowerCase();
+    const hit = ts.find((t) => t.id === s) || ts.find((t) => t.name.toLowerCase() === low);
+    return hit ? hit.id : "";
+  };
+  const summarizeRes = (r, full) => {
+    if (!r) return null;
+    if (!r.ok) return { ok: false, error: String(r.error || "failed").slice(0, full ? 1500 : 300) };
+    const cols = (r.columns || []).slice(0, full ? 50 : 20), rows = r.rows || [];
+    const base = { ok: true, columns: cols, row_count: rows.length, rowcount: r.rowcount ?? null, truncated: !!r.truncated, ms: r.ms ?? null };
+    if (full && cols.length) base.sample = rows.slice(0, 15).map((row) => row.slice(0, cols.length).map((v) => v == null ? null : String(v).slice(0, 120)));
+    return base;
+  };
+  const chatCtx = (withFocus) => {
+    const cur = tabRef.current, cs = connsRef.current, ac = cur ? cs.find((c) => c.id === cur.conn) : null;
+    return {
+      active_tab: withFocus && cur ? cur.id : "",
+      active_conn: ac ? { id: ac.id, name: ac.name, driver: ac.driver, readonly: !!ac.readonly, scope: scope.current[ac.id] || {} } : null,
+      tabs: tabsRef.current.map((t, i) => {
+        const c = cs.find((x) => x.id === t.conn), isAct = withFocus && cur && t.id === cur.id;
+        return { id: t.id, n: i + 1, name: t.name, conn_id: t.conn || "", conn_name: c ? c.name : "", driver: c ? c.driver : "",
+          sql: (t.sql || "").slice(0, isAct ? 6000 : 1200), params: isAct ? (t.params || {}) : {}, running: !!runningRef.current[t.id],
+          result: summarizeRes(resultsRef.current[t.id], isAct) };
+      }),
+    };
+  };
+  const chatApply = async (a) => {
+    let target = null;
+    if (a.op === "new") {
+      const cid = resolveConnId(a.conn) || (tabRef.current && tabRef.current.conn) || (connsRef.current[0] && connsRef.current[0].id) || "";
+      target = { id: uid(), name: (a.name || "AI query").slice(0, 40), sql: (a.src || "").trimEnd() + "\n", conn: cid, params: {} };
+      tabsRef.current = [...tabsRef.current, target];
+      tabRef.current = target;
+      newTab(target);
+    } else {
+      const tid = resolveTabId(a.tab), t0 = tabsRef.current.find((x) => x.id === tid);
+      if (!t0) throw new Error("No query tab " + a.tab);
+      if (a.op === "replace") {
+        if (t0.sql.trim()) setHist((h) => { const n = [{ sql: t0.sql, conn: t0.conn, name: (connsRef.current.find((c) => c.id === t0.conn) || {}).name || "", at: Date.now() }, ...h].slice(0, 60); LS.set("hist", n); return n; });
+        const cid = a.conn ? (resolveConnId(a.conn) || t0.conn) : t0.conn, sql = (a.src || "").trimEnd() + "\n";
+        patchT(tid, { sql, conn: cid });
+        target = { ...t0, sql, conn: cid };
+        tabsRef.current = tabsRef.current.map((x) => (x.id === tid ? target : x));
+      } else target = t0;
+      tabRef.current = target;
+      show(tid);
+    }
+    const c = connsRef.current.find((x) => x.id === target.conn), connName = c ? c.name : "";
+    if (!a.run) return { ran: false, ok: true, id: target.id, name: target.name, connName };
+    const r = await execT(target, null, { readonly: !!a.auto, silent: true });
+    return { ran: true, ok: !!(r && r.ok), id: target.id, name: target.name, connName, columns: (r && r.columns) || [], rows: (r && r.rows) || [],
+      rowcount: r ? r.rowcount : null, truncated: !!(r && r.truncated), ms: r ? r.ms : null, err: r && !r.ok ? r.error || "failed" : "" };
+  };
   const fx = useRef(null);
-  fx.current = { patchT, runT, stopT, saveFileT, applyAiT, addParamT, renameT, setImp, setEh, limit };
+  fx.current = { patchT, runT, stopT, saveFileT, applyAiT, addParamT, renameT, setImp, setEh, limit, chat, openChat, chatCtx, chatApply, resolveTabId, show };
+  const chatStudio = useMemo(() => ({
+    ctx: (f) => fx.current.chatCtx(f), apply: (a) => fx.current.chatApply(a), resolveTabId: (ref) => fx.current.resolveTabId(ref),
+    tabName: (id) => { const t = tabsRef.current.find((x) => x.id === id); return t ? t.name : ""; },
+    show: (id) => { if (tabsRef.current.some((x) => x.id === id)) fx.current.show(id); },
+  }), []);
   // ---- tabs: drag one along a tab bar to reorder, onto another pane's bar to move it, onto a pane's edge to split, its middle to move into it
   const [dnd, setDnd] = useState(""), [tdrop, setTdrop] = useState(null), [zone, setZone] = useState(null), [tctx, setTctx] = useState(null);
   const endDnd = () => { setDnd(""); setTdrop(null); setZone(null); };
@@ -464,7 +552,7 @@ function Studio({ conns, post, api, envs, go, init }) {
         <button class="btn sm nbj-manage" onClick=${() => go("connections")}>${Ic("plus", 12)} Add or edit connections</button>
         <h6 class="nbj-sec">Results</h6>
         <label class="nbj-srow" style="cursor:default"><span class="nbj-fn"><span>Row limit</span><small>Rows fetched per query</small></span><select value=${limit} onChange=${(e) => setLimit(+e.target.value)} aria-label="Row limit">${[100, 500, 1000, 5000, 20000, 50000].map((n) => html`<option value=${n}>${num(n)}</option>`)}</select></label></div></aside>`}
-    <section ref=${mainRef} class=${"nbj-main nbj-panes sq-panes sq-" + lay.dir + (NP > 1 ? " multi" : "") + (dnd ? " dnd" : "")} style=${g.style}>
+    <div class=${"sq-stage" + (chat && dock ? " docked" : "")}><section ref=${mainRef} class=${"nbj-main nbj-panes sq-panes sq-" + lay.dir + (NP > 1 ? " multi" : "") + (dnd ? " dnd" : "")} style=${g.style}>
       <div class="nbj-pchrome">${lay.panes.map((pn, i) => html`<div key=${"b" + i} class=${"sq-tabs nbj-tbar" + (NP > 1 && i === lay.act ? " act" : "") + (tdrop && tdrop.pane === i && tdrop.idx >= pn.tabs.length ? " dropend" : "")} style=${g.area(i, 1)} role="tablist"
           onDragOver=${barOver(i)} onDragLeave=${(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setTdrop(null); }} onDrop=${barDrop(i)}>
           ${pn.tabs.map((id, ti) => tabEl(id, i, ti))}<button class="ibtn" title="New query tab" aria-label="New query tab" onClick=${() => addTab("", null, i)}>${Ic("plus", 14)}</button></div>`)}
@@ -474,6 +562,7 @@ function Studio({ conns, post, api, envs, go, init }) {
         return html`<div key=${"p" + i} class="nbj-tab sq-qpane" style=${g.area(i, 2)} onPointerDownCapture=${() => { if (lay.act !== i) L((l) => ({ ...l, act: i })); }} onFocusIn=${() => { if (lay.act !== i) L((l) => ({ ...l, act: i })); }}>
           <${QueryPane} key=${t.id} t=${t} conns=${conns} post=${post} api=${api} res=${results[t.id]} busy=${!!running[t.id]} fx=${fx} hist=${hists.current[t.id] ||= {}} rootRef=${rootRef}/></div>`; })}</div>
     </section>
+    ${chat && html`<${SqlChat} conns=${conns} conn=${conn} tab=${tab} results=${results} running=${running} post=${post} studio=${chatStudio} dock=${dock} setDock=${setDock} close=${() => openChat(false)}/>`}</div>
     ${tctx && html`<${CtxMenu} at=${tctx.at} items=${tabItems(tctx.id)} close=${() => setTctx(null)}/>`}</div>`;
 }
 

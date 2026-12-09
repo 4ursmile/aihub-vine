@@ -23,10 +23,20 @@ export function langOf(h, path) {
   return l && l !== "txt" && h.getLanguage(l) ? l : null;
 }
 export const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-const MAX_HL = 1.5e6;
+const MAX_HL = 1.5e6, HL_CACHE_MAX = 400, HL_CACHE_LEN = 60000;
+const hlCache = new Map();
 // highlighted HTML of the whole text (plain escaped text when there is no language or highlight.js is not loaded yet)
 export function colorize(h, lang, text) {
-  if (!h || !lang || text.length > MAX_HL) return esc(text);
+  if (!h || !lang || !text || text.length > MAX_HL) return esc(text || "");
+  if (text.length <= HL_CACHE_LEN) {
+    const k = lang + "\0" + text, hit = hlCache.get(k);
+    if (hit !== undefined) { hlCache.delete(k); hlCache.set(k, hit); return hit; }
+    let out;
+    try { out = h.highlight(text, { language: lang, ignoreIllegals: true }).value; } catch (e) { out = esc(text); }
+    hlCache.set(k, out);
+    if (hlCache.size > HL_CACHE_MAX) hlCache.delete(hlCache.keys().next().value);
+    return out;
+  }
   try { return h.highlight(text, { language: lang, ignoreIllegals: true }).value; } catch (e) { return esc(text); }
 }
 // split highlighted HTML into lines, closing the spans open at each line end and reopening them on the next line

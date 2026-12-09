@@ -141,6 +141,7 @@ aihub space comments alice@q3-review                          # threads, newest 
 aihub space comment alice@q3-review "Typo here, @bob" --slide 4   # --reply ID answers a comment; @name / @group alerts that person or group on the hub (they must be able to open the space)
 aihub space resolve alice@q3-review 12 [--reopen]
 aihub space versions alice@q3-review                          # revision, date, author, size, note
+aihub space pull alice@team-site [DEST] [--rev N] [--force]   # download into DEST (default ./team-site): a .tar.gz/.zip site is extracted (no absolute paths, .., links; size/file caps), any other space is saved as its file; a non-empty DEST needs --force
 aihub space restore alice@q3-review 3 [--note TEXT]           # publishes revision 3 again as a NEW revision
 ```
 

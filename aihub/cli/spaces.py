@@ -3,11 +3,16 @@ Stdlib only. A folder is packed as a .tar.gz site (needs index.html); a file is 
 import io
 import os
 import re
+import shutil
+import stat
 import tarfile
+import tempfile
 import time
 import urllib.parse
 import webbrowser
+import zipfile
 
+from ..core import archive
 from . import api, paths, ui
 
 KINDS = ("doc", "slides", "report", "pdf", "sheet", "dashboard", "html")
@@ -152,24 +157,14 @@ def cli(a):
         webbrowser.open(u)
     elif act == "get":
         rev = getattr(a, "rev", None)
-        if rev is not None:                                   # an older revision: its own file name
-            v = [x for x in api.call("GET", "/spaces/%s/versions" % e)["items"] if x["rev"] == rev]
-            if not v:
-                raise ValueError("%s has no revision %d (see `aihub space versions %s`)" % (ref, rev, ref))
-            name = v[0]["filename"]
-        else:
-            name = api.call("GET", "/spaces/" + e)["filename"]
+        name = _filename(ref, e, rev)
         out = a.output or name or (ref.split("@")[1] + ".bin")
-        path = "/spaces/%s/file" % e + ("?rev=%d" % rev if rev is not None else "")
-        with api._req("GET", path, timeout=600) as r, open(out, "wb") as f:
-            while True:
-                b = r.read(1 << 20)
-                if not b:
-                    break
-                f.write(b)
+        _download(e, rev, out)
         ui.result({"saved": out, "rev": rev})
         ui.out()
         ui.good("saved " + out + (" (revision %d)" % rev if rev is not None else ""))
+    elif act == "pull":
+        return _pull(a, ref, e)
     elif act == "rm":
         if not a.yes and not ui.confirm("Delete %s for everyone?" % ref, default=False):
             raise ValueError("not deleted (use --yes to skip the question)")
@@ -226,6 +221,99 @@ def cli(a):
         return _versions(a, act, ref, e)
     else:
         raise ValueError("unknown action " + act)
+
+
+def _filename(ref, e, rev):
+    """The stored file name of the current revision, or of revision `rev`."""
+    if rev is not None:                                       # an older revision: its own file name
+        v = [x for x in api.call("GET", "/spaces/%s/versions" % e)["items"] if x["rev"] == rev]
+        if not v:
+            raise ValueError("%s has no revision %d (see `aihub space versions %s`)" % (ref, rev, ref))
+        return v[0]["filename"]
+    return api.call("GET", "/spaces/" + e)["filename"]
+
+
+def _download(e, rev, out):
+    path = "/spaces/%s/file" % e + ("?rev=%d" % rev if rev is not None else "")
+    with api._req("GET", path, timeout=600) as r, open(out, "wb") as f:
+        while True:
+            b = r.read(1 << 20)
+            if not b:
+                break
+            f.write(b)
+
+
+ARCHIVES = (".tar.gz", ".tgz", ".zip")
+
+
+def _bad_name(n):
+    parts = n.replace("\\", "/").split("/")
+    return not n or n.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", n) is not None or ".." in parts
+
+
+def _check_archive(path, zipped):
+    """Refuse absolute paths, `..`, links and devices before anything is written (count and size caps: archive.safe_extract)."""
+    if zipped:
+        with zipfile.ZipFile(path) as z:
+            for i in z.infolist():
+                if _bad_name(i.filename):
+                    raise ValueError("unsafe path in archive: %s" % i.filename)
+                if stat.S_ISLNK(i.external_attr >> 16):
+                    raise ValueError("archive holds a symlink: %s" % i.filename)
+        return
+    with tarfile.open(path) as t:
+        for m in t.getmembers():
+            if _bad_name(m.name):
+                raise ValueError("unsafe path in archive: %s" % m.name)
+            if m.issym() or m.islnk():
+                raise ValueError("archive holds a link: %s" % m.name)
+            if not (m.isfile() or m.isdir()):
+                raise ValueError("unsupported member: %s" % m.name)
+
+
+def _pull(a, ref, e):
+    """Download a space into DEST: a packed site (.tar.gz / .zip) is extracted safely, any other file is saved under its name."""
+    rev = getattr(a, "rev", None)
+    name = os.path.basename((_filename(ref, e, rev) or "").replace("\\", "/")) or (ref.split("@")[1] + ".bin")
+    dest = os.path.abspath(os.path.expanduser(a.extra or a.output or ref.split("@")[1]))
+    if os.path.exists(dest) and not os.path.isdir(dest):
+        raise ValueError("%s exists and is not a folder" % dest)
+    if os.path.isdir(dest) and os.listdir(dest) and not getattr(a, "force", False):
+        raise ValueError("%s is not empty (use --force to write into it)" % dest)
+    tmp = tempfile.mkdtemp(prefix="aihub-pull-")
+    try:
+        got = os.path.join(tmp, "dl", name)
+        os.makedirs(os.path.dirname(got))
+        _download(e, rev, got)
+        site = name.lower().endswith(ARCHIVES)
+        if site:
+            _check_archive(got, name.lower().endswith(".zip"))
+            root = archive.safe_extract(got, os.path.join(tmp, "x"))
+        else:
+            root = os.path.dirname(got)
+        written = []
+        for d, dirs, files in os.walk(root):
+            dirs.sort()
+            for f in sorted(files):
+                src = os.path.join(d, f)
+                if os.path.islink(src):
+                    continue
+                rel = os.path.relpath(src, root)
+                out = os.path.join(dest, rel)
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                shutil.copyfile(src, out)
+                written.append(rel.replace(os.sep, "/"))
+        os.makedirs(dest, exist_ok=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    ui.result({"ref": ref, "rev": rev, "dest": dest, "extracted": site, "filename": name, "files": written})
+    ui.out()
+    for w in written[:50]:
+        ui.out("  " + os.path.join(dest, w))
+    if len(written) > 50:
+        ui.info("... and %d more" % (len(written) - 50))
+    ui.good("pulled %s%s into %s (%d file%s%s)" % (ref, " revision %d" % rev if rev is not None else "", dest, len(written),
+                                                 "" if len(written) == 1 else "s", ", extracted from " + name if site else ""))
 
 
 def _size(n):

@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from . import nodeenv, sqlstudio, store
+from . import nodeenv, sqlstudio, store, term
 from .wsclient import WS
 
 SECRET = "jupyter:"
@@ -383,6 +383,8 @@ def local_start(rec):
     # the env's own kernelspecs first: a user-wide ~/Library/Jupyter/kernels/python3 (often pointing at a deleted venv) would shadow it
     share = os.path.join(os.path.dirname(os.path.dirname(py)), "share", "jupyter")
     env = dict(os.environ, JUPYTER_PREFER_ENV_PATH="1", JUPYTER_PATH=os.pathsep.join([share] + [x for x in os.environ.get("JUPYTER_PATH", "").split(os.pathsep) if x]))
+    if os.name != "nt":
+        env["SHELL"] = term.pick_shell()
     with open(log, "wb") as lf:
         p = subprocess.Popen(argv, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=root, env=env, start_new_session=True)
     lc = {"p": p, "port": port, "token": token}

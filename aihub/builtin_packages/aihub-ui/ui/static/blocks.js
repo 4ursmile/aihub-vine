@@ -20,7 +20,19 @@ function btn(icon, label, fn) {
   b.onclick = () => fn(b); return b;
 }
 function copyBtn(get) {
-  return btn("copy", "Copy", (b) => navigator.clipboard.writeText(get()).then(() => { const s = b.querySelector("span"); s.textContent = "Copied"; setTimeout(() => (s.textContent = "Copy"), 1400); }));
+  return btn("copy", "Copy", (b) => navigator.clipboard.writeText(get()).then(() => {
+    const s = b.querySelector("span"), ic = b.querySelector("svg");
+    if (s) s.textContent = "Copied";
+    if (ic) ic.replaceWith(iconEl("check"));
+    b.classList.add("copied");
+    clearTimeout(b._ct);
+    b._ct = setTimeout(() => {
+      const s2 = b.querySelector("span"), ic2 = b.querySelector("svg");
+      if (s2) s2.textContent = "Copy";
+      if (ic2) ic2.replaceWith(iconEl("copy"));
+      b.classList.remove("copied");
+    }, 1400);
+  }));
 }
 function head(icon, label, ...actions) {
   const h = el("div", "bk-head"); const l = el("span", "bk-title"); l.append(iconEl(icon), el("span", "", label));
@@ -101,6 +113,23 @@ function tableBlock(t) {
 // Raw HTML in an answer may never restyle or re-head the chat: <style>/<link>/<meta> are dropped, not just scripts.
 const SAFE = { USE_PROFILES: { html: true }, FORBID_TAGS: ["style", "link", "meta", "title", "base", "head", "noscript"] };
 const mdHtml = (t) => DOMPurify.sanitize(marked.parse(t || ""), SAFE);
+const fastMdCache = new Map();
+const COMPLEX_MD = /(?:^|\n)\s*(?:```|~~~|\|[^\n]*\|)/;
+// Fast, synchronous, cached renderer for plain notebook markdown cells (headings, prose, lists, links, inline code):
+// avoids Md's rAF mount delay and height jump during scrolling; fenced blocks and tables fall back to full Md.
+export function FastMd({ text }) {
+  if (!text) return null;
+  if (text.length <= 20000 && !COMPLEX_MD.test(text)) {
+    let h = fastMdCache.get(text);
+    if (h === undefined) {
+      h = mdHtml(text).replace(/<a\s/gi, '<a target="_blank" rel="noopener noreferrer" ');
+      fastMdCache.set(text, h);
+      if (fastMdCache.size > 500) fastMdCache.delete(fastMdCache.keys().next().value);
+    }
+    return html`<div class="md" dangerouslySetInnerHTML=${{ __html: h }}></div>`;
+  }
+  return html`<${Md} text=${text}/>`;
+}
 // A model sometimes writes tool-call markup as text (<invoke name=..>, <parameter>, <function_calls>). Markdown reads a lone tag line as an
 // HTML block that swallows the code fence under it, so those tag lines are removed outside fences.
 const FAKE_CALL = /^\s*<\/?(?:antml:)?(?:invoke|parameter|function_calls|function_results|tool_use|tool_call)\b[^>]*>\s*$/i;

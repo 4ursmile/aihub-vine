@@ -1185,7 +1185,7 @@ def save_ui_mcp(d):
 
 
 # ---- preferences (not secret): policy guard for UI chats, auto-compact
-PREF_DEFAULTS = {"policy": "off", "autocompact": True, "compact_pct": 80, "claude_settings": "", "window": 1_000_000, "free_model": "", "model_picker": True, "online_search": True, "auto_engine": True, "auto_engine_claude": False, "alerts": [], "auto_update": "on"}
+PREF_DEFAULTS = {"policy": "off", "autocompact": True, "compact_pct": 80, "claude_settings": "", "window": 1_000_000, "free_model": "", "model_picker": True, "online_search": True, "auto_engine": True, "auto_engine_claude": False, "alerts": [], "auto_update": "on", "shared_memory": True}
 ALERT_PERIODS = ("today", "week", "month", "quarter", "last")
 
 
@@ -1247,6 +1247,8 @@ def save_prefs(new):
         d["auto_engine"] = new["auto_engine"]
     if isinstance(new.get("auto_engine_claude"), bool):                # AIHubness may hand a task over to Claude Code
         d["auto_engine_claude"] = new["auto_engine_claude"]
+    if isinstance(new.get("shared_memory"), bool):                     # one Claude Code memory folder for every chat (chat.memory_dir)
+        d["shared_memory"] = new["shared_memory"]
     if isinstance(new.get("online_search"), bool):                     # off: Search answers only from this machine, the hub is never asked
         d["online_search"] = new["online_search"]
     try:

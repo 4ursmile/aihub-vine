@@ -16,8 +16,8 @@ import threading
 import time
 import uuid
 
-from . import auth, freechat, harness, store
-from .aihub import HOME, CLAUDE_HOME, CLAUDE_MISSING, claude_bin, claude_cmd, settings_path
+from . import auth, dashboards, freechat, harness, store
+from .aihub import HOME, CLAUDE_HOME, CLAUDE_MISSING, _json, claude_bin, claude_cmd, settings_path
 
 MODES = {"auto": "auto", "edits": "acceptEdits", "plan": "plan", "ask": "dontAsk", "bypass": "bypassPermissions"}
 EFFORT = ("low", "medium", "high", "xhigh", "max")
@@ -47,6 +47,10 @@ Without the guide: tell the user to type /create-work <description>.
 To change an EXISTING work: the works are JSON files in {WORKS_DIR} (one <id>.json each: id, title, description, nodes, edges; secret values are never in them, "__stored__" marks a saved secret).
 Read the file of the work the user means, then answer with ONE ```workflow block holding the whole updated work WITH its "id": keep the ids of the nodes that stay (their saved secrets
 and credential sets are kept), give new nodes new ids, leave secret fields out. The page shows the changes and an Apply button (and Undo); nothing changes before the user applies it.
+Data: the user's databases are in Data Studio. Run `{SQL_CLI}` with `connections`, `schema [CONN] [--table T]` or `query CONN "SELECT ..." [--limit N]` (read-only) to look at them;
+answer from real rows. For a dashboard the user keeps (it shows in the sidebar, refreshes from the database, publishes as a Space, refreshes on a schedule) read {G_DASH} first.
+Earlier chats: when the user refers to an earlier conversation ("like last time", "the report we made"), run `{CHAT_CLI} search WORDS` and
+`{CHAT_CLI} show ID` to read it instead of guessing.{MEM_LINE}
 Notebooks: the user's Jupyter servers live on the Notebook page. `{NB_CLI} servers`, `{NB_CLI} ls SERVER [FOLDER]` and `{NB_CLI} run SERVER PATH [--param k=v ...] [--timeout S]` run a notebook on a fresh kernel and print every cell's output and its `result` variable; answer from those real outputs."""
 
 GUIDES = {
@@ -70,6 +74,58 @@ and exports PowerPoint, Word, PDF or Markdown. If the user's message carries a [
 """,
 }
 LAZY_EXTRA = 4000                  # page rules longer than this (the OpenUI language, ~30 KB) go to a guide file instead of the prompt
+
+
+def sql_cli():
+    """The command a chat runs for Data Studio (connections, schema, read-only queries, dashboards)."""
+    return "%s %s" % (sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sqlcli.py"))
+
+
+def chat_cli():
+    """The command a chat runs to find and read the user's earlier chats (chatcli.py: search, show)."""
+    return "%s %s" % (sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "chatcli.py"))
+
+
+def memory_dir():
+    """One Claude Code auto-memory folder for every UI chat, or None. Each chat works in its own folder, and Claude Code keeps its memory per
+    folder, so without this a note saved in one chat is never seen again. None: Settings switched it off, or the user's own settings
+    already choose the memory folder or switch memory off (theirs wins)."""
+    if not store.prefs().get("shared_memory", True) or os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"):
+        return None
+    sp, custom = settings_path()
+    for f in (os.path.join(CLAUDE_HOME(), "settings.json"), os.path.join(CLAUDE_HOME(), "settings.local.json")) + ((sp,) if custom else ()):
+        d = _json(f)
+        if isinstance(d, dict) and (d.get("autoMemoryDirectory") or d.get("autoMemoryEnabled") is False):
+            return None
+    d = store.ui_dir("memory")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def settings_args():
+    """--settings for a chat's claude: the file chosen in Settings and the shared memory folder. Claude Code keeps only the LAST --settings,
+    so a chosen file is copied with the memory folder added (rewritten only when it changes)."""
+    sp, custom = settings_path()
+    mem = memory_dir()
+    if not mem:
+        return ["--settings", sp] if custom else []
+    if not custom:
+        return ["--settings", json.dumps({"autoMemoryDirectory": mem})]
+    d = _json(sp)
+    if not isinstance(d, dict) or not d:
+        return ["--settings", sp]
+    d["autoMemoryDirectory"] = mem
+    out = store.ui_dir("claude-settings.json")
+    blob = json.dumps(d, indent=1, sort_keys=True)
+    try:
+        with open(out, encoding="utf-8") as f:
+            same = f.read() == blob
+    except OSError:
+        same = False
+    if not same:
+        from .secretbox import write_private
+        write_private(out, blob.encode("utf-8"))                     # it may carry env secrets like the original
+    return ["--settings", out]
 
 
 def guides_dir():
@@ -130,7 +186,7 @@ def build_system(extra="", soul=None):
     line, extra = _lazy_extra(extra or "")
     g = {k: _guide(k, v) or "(not available)" for k, v in GUIDES.items()}
     parts = [CANVAS_HELP.replace("{WORKS_GUIDE}", os.path.join(HOME(), "ui", "works-guide.md")).replace("{WORKS_DIR}", os.path.join(HOME(), "ui", "works")).replace("{G_DIAGRAMS}", g["diagrams"])
-             .replace("{SQL_CLI}", "%s %s" % (sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sqlcli.py"))).replace("{NB_CLI}", "%s %s" % (sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "nbcli.py"))).replace("{G_DOCS}", g["documents"]).replace("{G_EXTRA}", line)]
+             .replace("{SQL_CLI}", sql_cli()).replace("{CHAT_CLI}", chat_cli()).replace("{MEM_LINE}", " Your memory folder is shared by every chat here: keep in it what the user will want remembered next time." if memory_dir() else "").replace("{G_DASH}", dashboards.guide_path() or "(not available)").replace("{NB_CLI}", "%s %s" % (sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "nbcli.py"))).replace("{G_DOCS}", g["documents"]).replace("{G_EXTRA}", line)]
     try:
         if soul is None:
             with open(os.path.join(HOME(), "knowledge", "soul.md"), encoding="utf-8") as f:
@@ -489,11 +545,19 @@ class Feed:
                 self.pending.pop(0)
             return True
 
-    def answered(self):
+    def begin(self):
+        """A new message on a kept process: its first echo is the prompt again."""
+        with self.lock:
+            self.seen, self.pending = False, []
+
+    def answered(self, keep=False):
+        """An answer ended. -> True when the turn is over (no hint waiting). KEEP: stdin stays open for the chat's next message."""
         with self.lock:
             if self.pending and self.seen:                           # a hint came too late for this answer: claude answers it next, keep reading
-                return
-            self._close()
+                return False
+            if not keep:
+                self._close()
+            return True
 
     def close(self):
         with self.lock:
@@ -514,6 +578,206 @@ class Feed:
 
 
 feeds = {}
+
+
+# ---------- warm processes: `claude -p` spends ~4-6 s booting (node, settings, plugins, hooks, MCP) before it reads a message.
+# A chat keeps its process after an answer (stdin stays open: the next message goes to the same process), and the page asks for one
+# while the user types (warm()). Measured: first token 9.7 s cold -> 4.5 s pre-started -> 2.1 s on a kept process. An idle process
+# group holds ~380 MB, so few are kept and not for long. A process is reused only for the exact same command line, settings and env.
+WARM_MAX = max(0, int(os.environ.get("AIHUB_UI_WARM", "2") or 0))
+WARM_IDLE = max(30, int(os.environ.get("AIHUB_UI_WARM_IDLE", "300") or 300))
+
+
+class Proc:
+    """One `claude -p --input-format stream-json` process of a chat: its stdin feed and the tail of its stderr."""
+
+    def __init__(self, p, key):
+        self.p, self.key, self.feed, self.err, self.last = p, key, Feed(p), [], time.time()
+        threading.Thread(target=self._drain, daemon=True).start()
+
+    def _drain(self):
+        try:
+            for ln in self.p.stderr:
+                self.err.append(ln)
+                del self.err[:-20]
+        except (OSError, ValueError):
+            pass
+
+    def alive(self):
+        return self.p.poll() is None and self.feed.open
+
+
+pool = {}                                                                # sid -> Proc waiting for its next message
+
+
+def _spec(sess, model="", effort="", mode="auto", extra_env=None, mcp=None, add_dirs=None):
+    """-> (cmd, env, cwd, key) of the claude process for this chat. KEY says when a waiting process may take the message."""
+    sid = sess["id"]
+    cwd = store.session_dir(sid)
+    cmd = [claude_cmd(), "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+           "--input-format", "stream-json", "--replay-user-messages",          # stdin stays open: messages sent mid-answer reach it (hint())
+           "--permission-mode", MODES.get(mode, "auto")]
+    sp, custom = settings_path()
+    cmd += settings_args()                                           # the file chosen in Settings (merged over ~/.claude/settings.json) + shared memory
+    if model:
+        cmd += ["--model", model]
+    if effort in EFFORT:
+        cmd += ["--effort", effort]
+    stamp = []
+    for f in (sp, os.path.join(CLAUDE_HOME(), "settings.json")):
+        try:
+            st = os.stat(f)
+            stamp.append((f, st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
+    if sess.get("system"):
+        spf = os.path.join(store.ui_dir("system"), sid + ".md")     # a file, not argv: the prompt can be tens of KB
+        try:
+            with open(spf, encoding="utf-8") as f:
+                same = f.read() == sess["system"]
+        except OSError:
+            same = False
+        if not same:
+            with open(spf, "w", encoding="utf-8") as f:
+                f.write(sess["system"])
+        cmd += ["--append-system-prompt-file", spf]
+        stamp.append(hashlib.sha1(sess["system"].encode("utf-8", "replace")).hexdigest())
+    kd = os.path.join(HOME(), "knowledge")
+    if os.path.isdir(kd):
+        cmd += ["--add-dir", kd]
+    if os.path.isdir(guides_dir()):                                  # the guide files the prompt points to (read on demand)
+        cmd += ["--add-dir", guides_dir()]
+    for ad in add_dirs or ():                                        # folders a Works pointer names: Claude may read them
+        if os.path.isdir(ad):
+            cmd += ["--add-dir", ad]
+    mcp = mcp_config() or mcp
+    if mcp:
+        cmd += ["--mcp-config", mcp]
+        try:
+            with open(mcp, "rb") as f:
+                stamp.append(hashlib.sha1(f.read()).hexdigest())
+        except OSError:
+            pass
+    if sess.get("work"):                                             # a Works run: nobody can answer a question (auto mode's classifier decides tools)
+        cmd += ["--disallowedTools", "AskUserQuestion"]
+    env = dict(os.environ)
+    env.update(store.prefs_env())
+    env.update(clean_env(extra_env))
+    env["AIHUB_UI_SESSION"] = sid
+    key = hashlib.sha1(json.dumps([cmd, sess.get("claude"), sorted(env.items()), stamp], default=str).encode("utf-8", "replace")).hexdigest()
+    cmd += ["--resume", sess["claude"]] if sess.get("started") else ["--session-id", sess["claude"]]
+    return cmd, env, cwd, key
+
+
+def _spawn(cmd, env, cwd, key):
+    os.makedirs(cwd, exist_ok=True)
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, encoding="utf-8", errors="replace", start_new_session=True)
+    return Proc(p, key)
+
+
+def _end(proc):
+    proc.feed.close()
+    if proc.p.poll() is None:
+        _kill(proc.p)
+
+
+def _take(sid, key):
+    """The waiting process of this chat when it fits KEY (else it is ended). -> Proc or None."""
+    with plock:
+        proc = pool.pop(sid, None)
+    if proc and proc.key == key and proc.alive():
+        return proc
+    if proc:
+        _end(proc)
+    return None
+
+
+def _park(sid, proc):
+    """Keep a process that just answered for the chat's next message (at most WARM_MAX wait; the oldest goes)."""
+    if not WARM_MAX or not proc.alive():
+        _end(proc)
+        return
+    proc.last = time.time()
+    out = []
+    with plock:
+        old = pool.pop(sid, None)
+        pool[sid] = proc
+        while len(pool) > WARM_MAX:
+            oldest = min(pool, key=lambda k: pool[k].last)
+            out.append(pool.pop(oldest))
+    for x in out + ([old] if old and old is not proc else []):
+        _end(x)
+    _reaper()
+
+
+_reap = {"t": None}
+
+
+def _reaper():
+    with plock:
+        if _reap["t"] and _reap["t"].is_alive():
+            return
+
+        def loop():
+            while True:
+                time.sleep(20)
+                now, out = time.time(), []
+                with plock:
+                    for k in list(pool):
+                        if not pool[k].alive() or now - pool[k].last > WARM_IDLE:
+                            out.append(pool.pop(k))
+                    empty = not pool
+                for x in out:
+                    _end(x)
+                if empty:
+                    with plock:
+                        if not pool:
+                            _reap["t"] = None
+                            return
+        _reap["t"] = threading.Thread(target=loop, daemon=True)
+        _reap["t"].start()
+
+
+def warm(sess, model="", effort="", mode="auto", extra_env=None, mcp=None):
+    """Start this chat's claude process now (the page asks while the user types), so the message does not wait for it to boot.
+    -> True when one is waiting. Never for a chat that is answering, a Works run, or with warm processes turned off."""
+    sid = sess["id"]
+    if not WARM_MAX or sess.get("work") or active(sid) or busy(sid) or not claude_bin():
+        return False
+    if not auth.ready()["ok"]:
+        return False
+    cmd, env, cwd, key = _spec(sess, model, effort, mode, extra_env, mcp)
+    with plock:
+        cur = pool.get(sid)
+    if cur and cur.key == key and cur.alive():
+        cur.last = time.time()
+        return True
+    try:
+        proc = _spawn(cmd, env, cwd, key)
+    except OSError:
+        return False
+    if active(sid):                                                  # a message went out meanwhile: its turn starts its own
+        _end(proc)
+        return False
+    _park(sid, proc)
+    return True
+
+
+def release(sid):
+    """End the waiting process of a chat (deleted, its Claude session replaced)."""
+    with plock:
+        proc = pool.pop(sid, None)
+    if proc:
+        _end(proc)
+
+
+def shutdown():
+    with plock:
+        out = list(pool.values())
+        pool.clear()
+    for x in out:
+        _end(x)
 
 
 def hint(sid, text):
@@ -541,9 +805,7 @@ def btw(sess, text, model="", effort=""):
     cwd = store.session_dir(sid)
     os.makedirs(cwd, exist_ok=True)
     cmd = [claude_cmd(), "-p", "--output-format", "json", "--max-turns", "1", "--permission-mode", "dontAsk", "--no-session-persistence"]
-    sp, custom = settings_path()
-    if custom:
-        cmd += ["--settings", sp]
+    cmd += settings_args()
     model = model or sess.get("model") or ""
     if model:
         cmd += ["--model", model]
@@ -631,73 +893,55 @@ def turn(sess, text, model="", effort="", mode="auto", extra_env=None, mcp=None,
             pass
     snap_t = threading.Thread(target=snap, daemon=True)
     snap_t.start()
-    cmd = [claude_cmd(), "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-           "--input-format", "stream-json", "--replay-user-messages",          # stdin stays open: messages sent mid-answer reach it (hint())
-           "--permission-mode", MODES.get(mode, "auto")]
-    sp, custom = settings_path()
-    if custom:
-        cmd += ["--settings", sp]                                    # the file chosen in Settings, merged over ~/.claude/settings.json
-    cmd += ["--resume", sess["claude"]] if sess.get("started") else ["--session-id", sess["claude"]]
-    if model:
-        cmd += ["--model", model]
-    if effort in EFFORT:
-        cmd += ["--effort", effort]
-    if sess.get("system"):
-        sp = os.path.join(store.ui_dir("system"), sid + ".md")      # a file, not argv: the prompt can be tens of KB
-        if not os.path.exists(sp) or open(sp, encoding="utf-8").read() != sess["system"]:
-            with open(sp, "w", encoding="utf-8") as f:
-                f.write(sess["system"])
-        cmd += ["--append-system-prompt-file", sp]
-    kd = os.path.join(HOME(), "knowledge")
-    if os.path.isdir(kd):
-        cmd += ["--add-dir", kd]
-    if os.path.isdir(guides_dir()):                                  # the guide files the prompt points to (read on demand)
-        cmd += ["--add-dir", guides_dir()]
-    for ad in add_dirs or ():                                        # folders a Works pointer names: Claude may read them
-        if os.path.isdir(ad):
-            cmd += ["--add-dir", ad]
-    mcp = mcp_config() or mcp
-    if mcp:
-        cmd += ["--mcp-config", mcp]
-    if sess.get("work"):                                             # a Works run: nobody can answer a question (auto mode's classifier decides tools)
-        cmd += ["--disallowedTools", "AskUserQuestion"]
-    env = dict(os.environ)
-    env.update(store.prefs_env())
-    env.update(clean_env(extra_env))
-    env["AIHUB_UI_SESSION"] = sid
+    cmd, env, cwd, key = _spec(sess, model, effort, mode, extra_env, mcp, add_dirs)
+    keep = bool(WARM_MAX) and not sess.get("work")                    # a Works run is one message: its process ends with it
     if _cancelled(sid):
         snap_t.join()
         stopped.discard(sid)
         yield {"k": "done", "stopped": True}
         return
-    try:
-        p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, encoding="utf-8", errors="replace", start_new_session=True)
-    except OSError as e:
-        snap_t.join()
-        ev = {"k": "error", "text": "cannot start claude: %s. %s" % (e, CLAUDE_MISSING)}
-        store.append(sid, ev)
-        yield ev
-        return
+    proc = _take(sid, key)                                           # started while the user typed, or kept from the last answer
+    if proc is None:
+        try:
+            proc = _spawn(cmd, env, cwd, key)
+        except OSError as e:
+            snap_t.join()
+            ev = {"k": "error", "text": "cannot start claude: %s. %s" % (e, CLAUDE_MISSING)}
+            store.append(sid, ev)
+            yield ev
+            return
+    p = proc.p
     with plock:
         procs[sid] = p
     if _cancelled(sid):                                              # Stop arrived while claude was starting
         _kill(p)
-    errbuf = []
-    threading.Thread(target=lambda: errbuf.extend(p.stderr.readlines()[-20:]), daemon=True).start()
+    errbuf = proc.err
     snap_t.join()                                                    # the snapshot must hold the files as they were before claude sees the prompt
     before = prep["before"]
-    feed = Feed(p)
+    feed = proc.feed
+    feed.begin()
     with plock:
         feeds[sid] = feed
-    feed.write(text)
+    if not feed.write(text):                                         # a kept process that died meanwhile: one fresh start
+        _end(proc)
+        try:
+            proc = _spawn(cmd, env, cwd, key)
+        except OSError as e:
+            ev = {"k": "error", "text": "cannot start claude: %s. %s" % (e, CLAUDE_MISSING)}
+            store.append(sid, ev)
+            yield ev
+            return
+        p, errbuf, feed = proc.p, proc.err, proc.feed
+        with plock:
+            procs[sid], feeds[sid] = p, feed
+        feed.write(text)
     store.update_session(sid, started=True, model=model, effort=effort, mode=mode)       # (no write when nothing changed)
     ctx = None                                                       # context size: kept here, written once when the turn ends
     got_result = False
     seen_blocks = set()                                              # blocks of this turn already shown (see _fresh)
     t0 = time.time()
     try:
-        for ln in p.stdout:
+        for ln in iter(p.stdout.readline, ""):                       # (readline, not the file iterator: the process outlives this turn)
             try:
                 m = json.loads(ln)
             except ValueError:
@@ -764,7 +1008,7 @@ def turn(sess, text, model="", effort="", mode="auto", extra_env=None, mcp=None,
                         yield ev
             elif t == "result":
                 got_result = True
-                feed.answered()                                           # no hint waiting: stdin closes and claude ends after this answer
+                over = feed.answered(keep)                                # no hint waiting: the turn ends (the process waits for the next message, or exits)
                 made = [{"path": f["path"], "size": f["size"], "new": f["path"] not in before} for f in store.tree(sid) if before.get(f["path"]) != (f["mtime"], f["size"])]
                 if made:                                                  # whatever made them (Write, a shell command, a script)
                     ev = {"k": "files", "items": sorted(made, key=lambda x: (not x["new"], x["path"]))[:16]}
@@ -782,15 +1026,18 @@ def turn(sess, text, model="", effort="", mode="auto", extra_env=None, mcp=None,
                     err = {"k": "error", "text": why[-1200:]}      # the API's own message, not only a "failed" tag after the thinking
                     store.append(sid, err)
                     yield err
+                if over and keep:
+                    break
             elif t == "system" and m.get("subtype") == "api_retry":
                 ev = {"k": "note", "text": "API error%s, retrying (%s/%s): %s" % (
                     " " + str(m["error_status"]) if m.get("error_status") else "", m.get("attempt", "?"), m.get("max_retries", "?"), m.get("error") or "")}
                 store.append(sid, ev)
                 yield ev
-        try:
-            p.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            _kill(p)
+        if not (got_result and keep and p.poll() is None):
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                _kill(p)
     except GeneratorExit:                                            # whoever drives turn() went away: stop the child
         stop(sid)
         raise
@@ -799,7 +1046,10 @@ def turn(sess, text, model="", effort="", mode="auto", extra_env=None, mcp=None,
             procs.pop(sid, None)
             if feeds.get(sid) is feed:
                 feeds.pop(sid, None)
-        feed.close()
+        if got_result and keep and p.poll() is None and sid not in stopped:
+            _park(sid, proc)                                         # the next message goes to this process: no boot
+        else:
+            _end(proc)
         if ctx is not None:
             store.update_session(sid, ctx=ctx)                       # one write per turn (a crash loses only this number)
     for lost in feed.left():                                         # sent but never read (stopped, crashed): the page offers it again

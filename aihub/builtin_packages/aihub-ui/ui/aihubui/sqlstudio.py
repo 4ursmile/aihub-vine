@@ -6,6 +6,7 @@ nodeenv ("" = the UI's Python, a managed env name, or a path): drivers are insta
 
 Under AI Suite, SHARED connections ("sh-<id>", read-only, managed by the admin) come from the suite and every call on them goes to the suite's
 data door (AIHUB_SUITE_DATA_URL + token): the suite holds their login and checks each statement against the person's data layer."""
+import hashlib
 import json
 import os
 import re
@@ -540,6 +541,50 @@ def digest(box, cid, schema="", table="", fresh=False):
     return r
 
 
+DIGEST_STALE = 3600                          # a chat may use a schema this old at once (refreshed in the background): a digest costs seconds
+_digest_bg = set()
+_digest_bg_lock = threading.Lock()
+
+
+def _digest_later(box, cid, schema=""):
+    key = (cid, schema)
+    with _digest_bg_lock:
+        if key in _digest_bg:
+            return
+        _digest_bg.add(key)
+
+    def go():
+        try:
+            digest(box, cid, schema, fresh=True)
+        except Exception:
+            pass
+        finally:
+            with _digest_bg_lock:
+                _digest_bg.discard(key)
+    threading.Thread(target=go, daemon=True).start()
+
+
+def digest_fast(box, cid, schema=""):
+    """digest() for a chat message: a schema cached within DIGEST_STALE is used now (and refreshed behind it when past DIGEST_TTL)."""
+    hit = _digests.get((cid, schema, ""))
+    if hit:
+        age = time.time() - hit[0]
+        if age < DIGEST_STALE:
+            if age >= DIGEST_TTL:
+                _digest_later(box, cid, schema)
+            return hit[1]
+    return digest(box, cid, schema)
+
+
+def prefetch(box, limit=6):
+    """The user is typing in a chat: have the schemas of the saved connections ready (so the data context costs nothing at send time,
+    and auto_pick knows their table names). Only missing or expired ones, in the background."""
+    for c in _all()[:limit]:
+        hit = _digests.get((c["id"], "", ""))
+        if not hit or time.time() - hit[0] >= DIGEST_STALE * 0.8:            # digest_fast refreshes a used one itself; this only fills gaps
+            _digest_later(box, c["id"])
+
+
 def _fmt_digest(c, r, tables_only=False):
     head = "## %s  [id %s · %s%s%s]" % (c.get("name"), c.get("id"), c.get("driver"), " · read-only" if c.get("readonly") else "",
                                          " · shared by AI Suite, layer %s: masked columns show masked values" % c.get("layer") if c.get("shared") else "")
@@ -920,10 +965,10 @@ def mentioned(text):
     return out[:3]
 
 
-def smart_context(box, c, text, budget=9000):
+def smart_context(box, c, text, budget=9000, schema=""):
     """Schema of one connection for a chat message. Small databases in full; for a large one only the tables the message seems to be about
     (ranked by words shared with table and column names) get their columns, the rest are listed by name."""
-    r = digest(box, c["id"])
+    r = digest_fast(box, c["id"], schema)
     if not r.get("ok"):
         return _fmt_digest(c, r)
     tabs = r.get("tables") or []
@@ -945,11 +990,52 @@ def smart_context(box, c, text, budget=9000):
     return (body[:budget] + ("\nOther tables (names only, ask for one with describe/schema --table): " + ", ".join(rest)[:1500] if rest else ""))
 
 
-def chat_brief(box, text, engine="claude"):
-    """The text a message gets for each @data: mention. -> "" when it mentions none."""
-    cons = mentioned(text)
+DATA_ASK = re.compile(r"\b(data|database|databases|db|sql|query|queries|dataset|datasets|dashboards?|kpis?|metrics?|revenue|sales|orders|customers|"
+                      r"transactions|schema|tables)\b", re.I)
+
+
+def _cached_tables(cid):
+    """Table names of a connection already in the schema cache (never asks the database)."""
+    out = set()
+    for (c, _s, _t), (_ts, r) in list(_digests.items()):
+        if c == cid:
+            out.update(str(t.get("name", "")).lower().split(".")[-1] for t in r.get("tables") or [])
+    return {t for t in out if len(t) >= 4}
+
+
+def auto_pick(text, skip=()):
+    """Connections a message without @data: is about, so the chat gets their schema by itself: one it names, else (for a message that
+    reads like a data question) one whose known tables it names, else the only saved connection. SKIP: already briefed in this chat."""
+    text = str(text or "")
+    if DATA_MENTION.search(text):
+        return []
+    every = _all()
+    cons = [c for c in every if c.get("id") not in skip]
+    if not cons:
+        return []
+    low = text.lower()
+    words = set(re.findall(r"[a-z0-9_]+", low))
+    named = [c for c in cons if len(str(c.get("name") or "")) >= 3 and re.search(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(str(c["name"]).lower()), low)]
+    if named:
+        return named[:2]
+    if not DATA_ASK.search(text):
+        return []
+    hit = [c for c in cons if any(t in words or t.rstrip("s") in words for t in _cached_tables(c["id"]))]
+    if hit:
+        return hit[:1]
+    return cons[:1] if len(every) == 1 else []
+
+
+def chat_brief(box, text, engine="claude", cons=None):
+    """The text a message gets for each @data: mention (or for CONS, the connections auto_pick chose). -> "" when there are none."""
+    cons = mentioned(text) if cons is None else cons
     if not cons:
         return ""
+    try:
+        from . import dashboards
+        dash = dashboards.guide_path() if engine == "claude" else ""
+    except Exception:
+        dash = ""
     cli = "%s %s" % (sys.executable, CLI_PATH)
     parts = []
     for c in cons:
@@ -973,4 +1059,299 @@ def chat_brief(box, text, engine="claude"):
             % (mention_name(c), c["name"], c["driver"], c["id"], ", read-only" if c.get("readonly") else "", smart_context(box, c, text), how,
                ("\n- It is MongoDB: statements are mongo-shell style, db.<collection>.find({...}).limit(n) or db.<collection>.aggregate([...]); fields shown as a.b are nested." if mongo else ""),
                c["name"], c["name"]))
+        if dash:                                                         # (after formatting: the path is not a format string)
+            end = "[End of data source %s]" % c["name"]
+            parts[-1] = parts[-1][:-len(end)] + ("- When the user wants a dashboard to keep (sidebar, refresh, publish as a Space, scheduled refresh): "
+                                                 "read %s and save it with `dash save`.\n" % dash) + end
     return "\n\n".join(parts)
+
+
+# ---------- Data Studio chat: a conversation alongside the studio that sees the database schema(s), the open query tabs (the active one in full,
+# with its latest results or error) and edits/runs queries through fenced blocks the page applies. Sessions are persisted with their history.
+
+SQLCHAT = """You are the assistant inside Data Studio, a SQL and data workspace, working with the user on their databases and query tabs. Every message
+gives you the database schema(s), the open query tabs (the active tab in full, with its SQL, :parameters and latest result rows or error) and the
+conversation. Answer briefly and concretely; use only real table and column names from the schema and match the connection's SQL dialect.
+
+You can edit and run queries in Data Studio. Write a fenced block whose info string says what to do; the editor shows it as an action card (in Ask mode
+the user reviews and clicks Apply / Run; in Auto mode read-only blocks marked `run` execute automatically):
+```sql tab=current                   replace the SQL in the active query tab
+```sql tab=current run               replace the SQL in the active query tab and run it
+```sql tab=new name="Title" run      open a new query tab with this SQL and run it (add conn="<connection>" to target another connection)
+```sql tab=<id>                      replace a specific tab's SQL (add run to run it)
+```run tab=<id>                      run an existing tab as it is (empty block; tab=current also works)
+Other fenced blocks (with no tab=) are only shown, never applied.
+
+When you run queries, their results come back in the next message as "Query result": read them, inspect real values or fix errors (at most a few tries),
+and stop once the request is done; then summarize what you found in a few concise sentences.
+- Put a LIMIT on exploratory queries. Check real column values (SELECT col, COUNT(*) ... GROUP BY col LIMIT 20) when filtering on uncertain codes or text.
+- Never add `run` on statements that change data or schema (INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, TRUNCATE): leave off `run` so the user can review
+  and run them manually (Auto mode only executes read-only queries).
+- When the result will be charted in Data Studio, return a small aggregated table (a label or date column plus numeric columns).
+- Never invent data, credentials, table names or column names. Do not re-run a query that already answered the question."""
+SQLCHAT_MAX = 400
+_sqlchat_lock = threading.Lock()
+_SQLCID = re.compile(r"^[a-f0-9]{12,32}$")
+
+
+def _chat_dir(*a):
+    return store.ui_dir("sqlchat", *a)
+
+
+def _chat_index():
+    d = store._read(_chat_dir("index.json"), {})
+    return d if isinstance(d, dict) else {}
+
+
+def _chat_file(cid):
+    if not _SQLCID.match(str(cid or "")):
+        raise ValueError("bad chat id")
+    return _chat_dir(cid + ".json")
+
+
+def _chat_load(cid):
+    d = store._read(_chat_file(cid), None)
+    if not isinstance(d, dict):
+        raise ValueError("no such chat")
+    if not isinstance(d.get("messages"), list):
+        d["messages"] = []
+    return d
+
+
+def _chat_save(d):
+    store._write(_chat_file(d["id"]), d, compact=True)
+    with _sqlchat_lock:
+        ix = _chat_index()
+        ix[d["id"]] = {"conn": d.get("conn", ""), "conn_name": d.get("conn_name", ""), "title": d.get("title", ""), "updated": d.get("updated", 0), "n": len(d["messages"])}
+        if len(ix) > SQLCHAT_MAX:
+            for old in sorted(ix, key=lambda k: ix[k].get("updated") or 0)[: len(ix) - SQLCHAT_MAX]:
+                ix.pop(old, None)
+                try:
+                    os.remove(_chat_dir(old + ".json"))
+                except OSError:
+                    pass
+        store._write(_chat_dir("index.json"), ix, compact=True)
+
+
+def chat_op(op, b):
+    """list / get / delete / rename / mark (an applied block's state, so the history shows it)."""
+    conn = str(b.get("conn") or "")
+    if op == "list":
+        ix, every = _chat_index(), bool(b.get("all")) or not conn
+        rows = [dict(v, id=k) for k, v in ix.items() if every or v.get("conn") == conn]
+        rows.sort(key=lambda r: -(r.get("updated") or 0))
+        return {"sessions": rows[:200]}
+    cid = str(b.get("id") or "")
+    if op == "get":
+        return {"session": _chat_load(cid)}
+    if op == "delete":
+        try:
+            os.remove(_chat_file(cid))
+        except OSError:
+            pass
+        with _sqlchat_lock:
+            ix = _chat_index()
+            ix.pop(cid, None)
+            store._write(_chat_dir("index.json"), ix, compact=True)
+        return {"ok": True}
+    if op == "rename":
+        d = _chat_load(cid)
+        d["title"] = str(b.get("title") or "").strip()[:120] or d.get("title", "")
+        _chat_save(d)
+        return {"session": d}
+    if op == "mark":
+        d = _chat_load(cid)
+        try:
+            i, a = int(b.get("i")), str(int(b.get("a")))
+        except (TypeError, ValueError):
+            raise ValueError("bad mark")
+        if not 0 <= i < len(d["messages"]):
+            raise ValueError("bad mark")
+        st = str(b.get("state") or "")[:20]
+        d["messages"][i].setdefault("acts", {})[a] = st
+        _chat_save(d)
+        return {"ok": True}
+    raise ValueError("unknown chat op")
+
+
+def _fmt_tab_res(r, full=True):
+    if not isinstance(r, dict):
+        return ""
+    if not r.get("ok"):
+        err = str(r.get("error") or "failed").strip()
+        return "# error:\n" + err[: (1500 if full else 300)]
+    cols = [str(x) for x in (r.get("columns") or [])[:50]]
+    if not cols:
+        rc = r.get("rowcount")
+        ms = r.get("ms")
+        return "# result: OK" + (" (%s rows affected)" % rc if rc is not None and rc >= 0 else "") + (" · %s ms" % ms if ms is not None else "")
+    n = r.get("row_count", 0)
+    head = "# result: %s row%s%s (%s)%s" % (n, "" if n == 1 else "s", "+" if r.get("truncated") else "", ", ".join(cols), " · %s ms" % r["ms"] if r.get("ms") is not None else "")
+    sample = r.get("sample") if full and isinstance(r.get("sample"), list) else []
+    if not sample:
+        return head
+    lines = [head, " | ".join(cols)]
+    for row in sample[:15]:
+        if isinstance(row, list):
+            lines.append(" | ".join(_cell(v) for v in row[: len(cols)]))
+    return "\n".join(lines)
+
+
+def _studio_view(ctx, budget=14000):
+    """The open Data Studio tabs as the model sees them: active tab in full (SQL, params, latest results or error), other tabs shortened to fit."""
+    tabs = [t for t in (ctx.get("tabs") or []) if isinstance(t, dict)][:100]
+    if not tabs:
+        return "(no query tabs open)"
+    focus = str(ctx.get("active_tab") or "")
+    fi = next((i for i, t in enumerate(tabs) if str(t.get("id")) == focus), -1)
+
+    def fmt(t, level):
+        head = "[#%s id=%s] %r" % (t.get("n") or "?", t.get("id") or "", str(t.get("name") or "Query")[:60])
+        cn = str(t.get("conn_name") or "")
+        drv = str(t.get("driver") or "")
+        if cn or drv:
+            head += " (conn: %s%s)" % (cn or "?", ", " + drv if drv else "")
+        if t.get("running"):
+            head += " (RUNNING)"
+        if focus and str(t.get("id")) == focus:
+            head += "  <- ACTIVE"
+        sql = str(t.get("sql") or "")
+        if level == 0:
+            first = sql.strip().split("\n")[0][:120] if sql.strip() else "(empty)"
+            r = t.get("result")
+            tag = " [error]" if isinstance(r, dict) and not r.get("ok") else " [%s rows]" % r.get("row_count", 0) if isinstance(r, dict) and r.get("ok") and r.get("columns") else ""
+            return head + ": " + first + tag
+        body = sql[: (6000 if level == 2 else 1000)] + ("\n…" if len(sql) > (6000 if level == 2 else 1000) else "")
+        parts = [head, body or "(empty)"]
+        params = t.get("params") if isinstance(t.get("params"), dict) else {}
+        if level == 2 and params:
+            used_p = {k: v for k, v in params.items() if str(v) != ""}
+            if used_p:
+                parts.append("# params: " + ", ".join("%s=%r" % (k, str(v)[:60]) for k, v in list(used_p.items())[:20]))
+        rt = _fmt_tab_res(t.get("result"), full=(level == 2))
+        if rt:
+            parts.append(rt)
+        return "\n".join(parts)
+
+    levels = [2 if i == fi else 1 for i in range(len(tabs))]
+    parts = [fmt(t, levels[i]) for i, t in enumerate(tabs)]
+    size = sum(len(p) for p in parts)
+    for i in range(len(tabs)):
+        if size <= budget:
+            break
+        if i != fi and levels[i] > 0:
+            short = fmt(tabs[i], 0)
+            size -= len(parts[i]) - len(short)
+            parts[i], levels[i] = short, 0
+    return "\n\n".join(parts)
+
+
+def _chat_transcript(msgs, budget=20000):
+    out, size = [], 0
+    for m in reversed(msgs):
+        who = {"user": "User", "assistant": "Assistant", "result": "Query result"}.get(m.get("role"), "Note")
+        t = "%s: %s" % (who, str(m.get("text") or "")[:8000])
+        if size + len(t) > budget and out:
+            break
+        out.append(t)
+        size += len(t)
+    return "\n\n".join(reversed(out))
+
+
+def _chat_schemas(box, conn, others, scope_schema, user_text, budget=16000):
+    """Schema text for the active connection (+ any extra selected connections), plus whether any is MongoDB."""
+    cons = []
+    if conn:
+        try:
+            cons.append(resolve(conn))
+        except ValueError:
+            pass
+    for o in others or []:
+        try:
+            c = resolve(o)
+        except ValueError:
+            continue
+        if all(x["id"] != c["id"] for x in cons):
+            cons.append(c)
+    if not cons:
+        all_c = list(_all())
+        if len(all_c) == 1:
+            cons = all_c
+    if not cons:
+        return "(no connection selected)", False
+    mongo = any(_is_mongo(c) for c in cons)
+    if len(cons) == 1:
+        return smart_context(box, cons[0], user_text, budget=budget, schema=scope_schema), mongo
+    return ai_context(box, [c["id"] for c in cons], budget=budget), mongo
+
+
+def _ask_chat(box, system, prompt, model="", tokens=8000):
+    from . import magic
+    return magic.ask_model(system, prompt, model, box.get_all() if box else None, "auto", tokens)
+
+
+def chat_send(box, b):
+    """Add the user's message (or the results of queries the assistant ran) and the assistant's reply. -> {session}."""
+    text, kind = str(b.get("text") or "").strip(), "result" if b.get("kind") == "result" else "user"
+    results = str(b.get("results") or "").strip()
+    if not text and not results:
+        raise ValueError("write a message")
+    cid, now = str(b.get("id") or ""), time.time()
+    conn_ref = str(b.get("conn") or "")
+    cur_c = None
+    if conn_ref:
+        try:
+            cur_c = resolve(conn_ref)
+        except ValueError:
+            cur_c = None
+    if cid:
+        d = _chat_load(cid)
+    else:
+        d = {"id": hashlib.sha1(("%s|%s|%s" % (conn_ref, now, os.urandom(8).hex())).encode()).hexdigest()[:20],
+             "conn": cur_c["id"] if cur_c else conn_ref, "conn_name": cur_c["name"] if cur_c else "", "title": "", "created": now, "messages": []}
+    if cur_c and not d.get("conn"):
+        d["conn"], d["conn_name"] = cur_c["id"], cur_c["name"]
+    elif cur_c and d.get("conn") == cur_c["id"] and not d.get("conn_name"):
+        d["conn_name"] = cur_c["name"]
+    if results:
+        d["messages"].append({"role": "result", "text": results[:12000], "at": now})
+    if text:
+        m = {"role": kind, "text": text[:12000], "at": now}
+        if b.get("focus"):
+            m["focus"] = str(b.get("focus"))[:60]
+        d["messages"].append(m)
+    if not d.get("title"):
+        first = next((m["text"] for m in d["messages"] if m.get("role") == "user"), "")
+        d["title"] = re.sub(r"\s+", " ", first).strip()[:70] or "Data Studio chat"
+    ctx = b.get("ctx") if isinstance(b.get("ctx"), dict) else {}
+    ac = ctx.get("active_conn") if isinstance(ctx.get("active_conn"), dict) else {}
+    scope_schema = str((ac.get("scope") or {}).get("schema") or "") if isinstance(ac.get("scope"), dict) else ""
+    others = [str(x) for x in b.get("others")] if isinstance(b.get("others"), list) else []
+    qtext = text if kind == "user" else next((m["text"] for m in reversed(d["messages"]) if m.get("role") == "user"), "")
+    schemas, mongo = _chat_schemas(box, conn_ref or d.get("conn") or "", others, scope_schema, qtext)
+    system = SQLCHAT + ("\n\n" + MONGO_NOTE + "\nFor MongoDB connections you may use ```javascript or ```mongodb or ```sql fences with the same tab= attributes." if mongo else "")
+    prompt = "# Database schemas\n%s\n\n# Open query tabs\n%s\n\n# Conversation\n%s\n\nReply as the Assistant to the last message." % (
+        schemas, _studio_view(ctx), _chat_transcript(d["messages"]))
+    try:
+        reply, used, _ = _ask_chat(box, system, prompt, str(b.get("model") or ""), 8000)
+    except RuntimeError as e:
+        d["updated"] = time.time()
+        _chat_save(d)
+        return {"session": d, "error": str(e)[:600]}
+    d["messages"].append({"role": "assistant", "text": reply.strip() or "(no answer)", "at": time.time(), "model": used})
+    d["updated"] = time.time()
+    _chat_save(d)
+    return {"session": d}
+
+
+def chat_retry(box, b):
+    """Ask again for the last message (after a failed call, or for another answer): drops any trailing assistant replies."""
+    d = _chat_load(str(b.get("id") or ""))
+    while d["messages"] and d["messages"][-1].get("role") == "assistant":
+        d["messages"].pop()
+    if not d["messages"]:
+        raise ValueError("nothing to retry")
+    last = d["messages"].pop()
+    _chat_save(d)
+    return chat_send(box, dict(b, id=d["id"], text=last.get("text", ""), kind=last.get("role"), focus=last.get("focus", ""), results=""))
+

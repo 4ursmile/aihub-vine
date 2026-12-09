@@ -34,9 +34,9 @@ if __name__ == "__main__" and os.environ.get("UI_MODE", "").strip().lower() == "
     from aihubui import suite                                                            # so it stays a small process (aihubui/suite.py)
     sys.exit(suite.main())
 
-from aihubui import aihub as A, auth, chat, chatshare, codecomplete, drawioview, freechat, gitinspect, harness, harnesstools, hubusage, jupyter, jupyterai, magic, mcpclient, nodeenv, officeview, searchidx, selfupdate, sources, spacebundle, sqlstudio, store, term, usagereport, workpkg, works as W    # noqa: E402
+from aihubui import aihub as A, auth, chat, chatshare, codecomplete, dashboards, drawioview, freechat, gitinspect, harness, harnesstools, hubusage, jupyter, jupyterai, magic, mcpclient, nodeenv, officeview, s3studio, searchidx, selfupdate, sources, spacebundle, sqlstudio, store, term, usagereport, workpkg, works as W    # noqa: E402
 from aihubui.secretbox import Box, write_private                  # noqa: E402
-from aihubui.webconst import CSP, GZIP_EXT, PUB_DIR, PUB_PREFIX, STATIC, STATIC_TYPES   # noqa: E402  (shared with the AI Suite front door)
+from aihubui.webconst import CSP, GZIP_EXT, PUB_DIR, PUB_PREFIX, STATIC, STATIC_TYPES, asset_ok   # noqa: E402  (shared with the AI Suite front door)
 
 MAX_BODY = 40 * 1024 * 1024
 TOKEN = secrets.token_urlsafe(32)
@@ -91,6 +91,7 @@ class H(BaseHTTPRequestHandler):
 
     # ---- plumbing
     _unread = False                                      # a request body is still on the socket: the reply must close the connection (keep-alive would read it as the next request)
+    _corp = "same-origin"                                # signed chat / dashboard files: "cross-origin", or their own sandboxed page (an opaque origin) cannot load its scripts and images
 
     def _send(self, code, body=b"", ctype="application/json", extra=None):
         self._head(code, ctype, len(body), extra)
@@ -108,7 +109,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", self._corp)
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -173,12 +174,17 @@ class H(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         self._unread = True
+        self._corp = "same-origin"
         try:
             self._unread = self._length() > 0
             if not self._host_ok():
                 return self._send(403, b"bad host or origin", "text/plain")
             if u.path.startswith("/w/"):
+                self._corp = "cross-origin"                                # (signed path, sandboxed page: see _corp)
                 return self._workfile(u.path)
+            if u.path.startswith("/d/") and method == "GET":
+                self._corp = "cross-origin"
+                return self._dashfile(u.path)
             if u.path.startswith("/nbframe/") and method == "GET":        # a notebook's rich HTML output: sandboxed, no cookie, the random id is the key
                 page = jupyter.FRAMES.get(u.path[9:])
                 return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8", {"Content-Security-Policy": PREVIEW_CSP}) if page else self._send(404, b"gone", "text/plain")
@@ -195,6 +201,8 @@ class H(BaseHTTPRequestHandler):
                     return self._json({"error": "not signed in to this UI; open the address from ~/.aihub/ui/url.txt"}, 401)
                 if method != "GET" and self.headers.get("X-AIHub-UI") != "1":
                     return self._json({"error": "missing header"}, 403)
+                if method == "POST" and u.path == "/api/s3/upload":
+                    return self._json(s3_upload(self, q))
                 body = self._body() if method != "GET" else {}
                 return self._api(method, u.path[5:], q, body)
             if method == "GET":
@@ -214,11 +222,13 @@ class H(BaseHTTPRequestHandler):
     # ---- static and chat files
     def _static(self, path, public=False):
         if public:                                       # only the public library folder, never the app itself
-            p = store.safe_join(PUB_DIR, unquote(path[len(PUB_PREFIX):]))
+            rel = unquote(path[len(PUB_PREFIX):])
+            p = store.safe_join(PUB_DIR, rel) if asset_ok(rel, public=True) else None
         elif not self._authed():
             return self._send(401, PAGE % b"This browser has no key for the UI yet. Run this in a terminal to open it:", "text/html; charset=utf-8")
         else:
-            p = store.safe_join(STATIC, unquote("index.html" if path in ("/", "") else path.lstrip("/")))
+            rel = unquote("index.html" if path in ("/", "") else path.lstrip("/"))
+            p = store.safe_join(STATIC, rel) if asset_ok(rel) else None        # web assets only: never a .py / .md / dotfile
         if not p or not os.path.isfile(p):
             return self._send(404, b"not found", "text/plain")
         ext = os.path.splitext(p)[1].lower()           # fixed: the OS table (Windows registry) may call .js text/plain, and browsers refuse such a module
@@ -276,6 +286,18 @@ class H(BaseHTTPRequestHandler):
         except OSError:
             pass
         self._send(200, data, ctype, {"Content-Security-Policy": PREVIEW_CSP, "Content-Disposition": disp})
+
+    def _dashfile(self, path):
+        """A dashboard's page and assets under /d/<id>/<signature>/..., sandboxed like chat files (no cookie needed, no /api access)."""
+        parts = path.split("/", 4)                        # '', 'd', id, sig, rest
+        if len(parts) < 5 or not dashboards.ID.match(parts[2]) or not hmac.compare_digest(parts[3], sig("d:" + parts[2])):
+            return self._send(403, b"forbidden", "text/plain")
+        rel = unquote(parts[4]) or "index.html"
+        p = store.safe_join(dashboards.folder(parts[2]), rel) if asset_ok(rel, public=True) and rel not in ("meta.json", "page.html") else None
+        if not p or not os.path.isfile(p):
+            return self._send(404, b"not found", "text/plain")
+        ctype = STATIC_TYPES.get(os.path.splitext(p)[1].lower()) or mimetypes.guess_type(p)[0] or "application/octet-stream"
+        return self._send_file(p, ctype, {"Content-Security-Policy": PREVIEW_CSP, "Content-Disposition": "inline"})
 
     def _send_file(self, p, ctype, extra):
         """A file streamed from disk (never read whole into memory): Content-Length from stat, one `Range: bytes=a-b` (206) for media, HEAD sends no body."""
@@ -539,11 +561,13 @@ def term_start(h, q, b):
         if os.name == "nt":                                # Windows: PowerShell (pwsh 7 if installed, else Windows PowerShell), cmd.exe only as a last resort
             sh = shutil.which("pwsh") or shutil.which("powershell") or os.environ.get("COMSPEC", "cmd.exe")
             argv = [sh] + (["-NoLogo"] if os.path.basename(sh).lower().startswith(("pwsh", "powershell")) else [])
+            env = dict(os.environ, AIHUB_NO_UPDATE="1")
         else:
-            sh = os.environ.get("SHELL") or "/bin/sh"
+            sh = term.pick_shell()
             argv = [sh, "-l"]
+            env = dict(os.environ, AIHUB_NO_UPDATE="1", SHELL=sh)
         try:
-            t = term.start(argv, dict(os.environ, AIHUB_NO_UPDATE="1"), cwd=cwd, shell=True)
+            t = term.start(argv, env, cwd=cwd, shell=True)
         except (RuntimeError, OSError) as e:
             raise Err(_term_error(e))
         return {"id": t.id, "services": [], "cwd": cwd}
@@ -693,40 +717,218 @@ def fs_pick(h, q, b):
     return {"path": path.rstrip("/\\") if len(path) > 3 else path}      # keeps "C:\\" whole
 
 
+def _fs_exts(raw):
+    return tuple(e.strip().lower() for e in str(raw or "").split(",") if e.strip())
+
+
+def _fs_places(home, dirs_only):
+    """Sidebar favorites + locations for the built-in macOS-style file browser (only folders that exist on this machine)."""
+    places = [{"name": "Home", "path": home, "ic": "home"}]
+    seen = {os.path.normcase(home)}
+    for name in ("Desktop", "Documents", "Downloads"):
+        d = os.path.join(home, name)
+        if os.path.isdir(d) and os.path.normcase(d) not in seen:
+            seen.add(os.path.normcase(d))
+            places.append({"name": name, "path": d, "ic": "folder"})
+    proj_added = 0
+    for name in ("Projects", "projects", "workspace", "Workspace", "work", "code", "dev", "src"):
+        d = os.path.join(home, name)
+        if os.path.isdir(d) and os.path.normcase(d) not in seen:
+            seen.add(os.path.normcase(d))
+            places.append({"name": name, "path": d, "ic": "code"})
+            proj_added += 1
+            if proj_added >= 2:
+                break
+    cl = os.path.join(home, ".claude")
+    if not dirs_only and os.path.isdir(cl) and os.path.normcase(cl) not in seen:
+        places.append({"name": ".claude", "path": cl, "ic": "sliders"})
+    locs = []
+    if os.name == "nt":
+        for d in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            p = d + ":\\"
+            if os.path.isdir(p):
+                locs.append({"name": d + ":", "path": p, "ic": "server"})
+    else:
+        locs.append({"name": "Computer", "path": "/", "ic": "server"})
+        for p in ("/workspace", "/data", "/srv", "/opt", "/tmp"):
+            if os.path.isdir(p):
+                locs.append({"name": os.path.basename(p), "path": p, "ic": "folder"})
+    return places, locs
+
+
 def fs_list(h, q, b):
-    """Folder listing for the file picker: folders and files with the wanted extension, only inside the user's home folder. Names and sizes, never contents."""
+    """Fast folder listing for the built-in file browser (os.scandir). Names, sizes and mtimes only — never file contents."""
     home = os.path.realpath(os.path.expanduser("~"))
-    want = str(q.get("ext") or ".json").lower()
     dirs_only = q.get("dirs") == "1"
-    raw = q.get("path") or (home if dirs_only else os.path.join(home, ".claude"))
+    raw_ext = q.get("ext") if "ext" in q else ("" if dirs_only else ".json")
+    exts = _fs_exts(raw_ext)
+    show_hidden = q.get("hidden") == "1"
+    raw = q.get("path") or (home if (dirs_only or not exts or ".json" not in exts) else os.path.join(home, ".claude"))
     p = os.path.realpath(os.path.expanduser(raw))
     if not os.path.isdir(p):
-        p = os.path.dirname(p) if os.path.isdir(os.path.dirname(p)) else home
-    if not dirs_only and not store.inside(p, home):
-        p = home
-    hide = {".ssh", ".gnupg", ".aws", ".kube", "Library", ".Trash", "node_modules", ".git"}
-    items = []
+        parent_try = os.path.dirname(p)
+        p = parent_try if parent_try and os.path.isdir(parent_try) else home
+    items, truncated = [], False
     try:
-        for n in sorted(os.listdir(p), key=str.lower):
-            full = os.path.join(p, n)
-            if n in hide:
-                continue
-            if os.path.isdir(full):
-                items.append({"name": n, "dir": True})
-            elif not dirs_only and n.lower().endswith(want):
+        with os.scandir(p) as it:
+            for e in it:
+                n = e.name
+                if n == ".DS_Store":
+                    continue
+                if not show_hidden and n.startswith("."):
+                    continue
                 try:
-                    items.append({"name": n, "dir": False, "size": os.path.getsize(full)})
+                    is_dir = e.is_dir(follow_symlinks=True)
                 except OSError:
-                    pass
-            if len(items) >= 600:
-                break
+                    continue
+                if not is_dir:
+                    if dirs_only:
+                        continue
+                    if exts and not n.lower().endswith(exts):
+                        continue
+                try:
+                    st = e.stat(follow_symlinks=True)
+                    size = 0 if is_dir else st.st_size
+                    mtime = int(st.st_mtime)
+                except OSError:
+                    size, mtime = 0, 0
+                items.append({"name": n, "dir": is_dir, "size": size, "mtime": mtime})
+                if len(items) >= 1000:
+                    truncated = True
+                    break
     except OSError as e:
-        raise Err("cannot read this folder: %s" % e.strerror)
+        raise Err("cannot read this folder: %s" % (e.strerror or e))
     items.sort(key=lambda i: (not i["dir"], i["name"].lower()))
-    drives = [{"name": d + ":", "path": d + ":\\"} for d in "CDEFGHIJKLMNOPQRSTUVWXYZ" if os.name == "nt" and os.path.isdir(d + ":\\")] if dirs_only else []
+    places, locations = _fs_places(home, dirs_only)
     up = os.path.dirname(p)
-    return {"path": p, "home": home, "parent": up if up != p and (dirs_only or store.inside(p, home) and os.path.normcase(p) != os.path.normcase(home)) else None, "items": items,
-            "places": [{"name": "Home", "path": home}] + drives + ([{"name": ".claude", "path": os.path.join(home, ".claude")}] if os.path.isdir(os.path.join(home, ".claude")) else [])}
+    return {"path": p, "home": home, "sep": os.sep, "parent": up if up != p else None,
+            "items": items, "truncated": truncated, "places": places, "locations": locations}
+
+
+def fs_mkdir(h, q, b):
+    """Create a new folder (supports nested relative names like 'a/b') strictly inside PATH."""
+    parent = os.path.realpath(os.path.expanduser(str(need(b, "path"))))
+    if not os.path.isdir(parent):
+        raise Err("parent folder does not exist")
+    raw = str(need(b, "name")).strip().replace("\\", "/")
+    if not raw or raw.startswith("/") or "\x00" in raw:
+        raise Err("enter a valid folder name")
+    segs = [s.strip() for s in raw.split("/") if s.strip()]
+    if not segs or any(s in (".", "..") or len(s) > 200 or (os.name == "nt" and ":" in s) for s in segs):
+        raise Err("invalid folder name")
+    target = os.path.abspath(os.path.join(parent, *segs))
+    if not store.inside(target, parent):
+        raise Err("folder must be inside the current folder")
+    if os.path.exists(target):
+        raise Err("already exists: %s" % "/".join(segs))
+    try:
+        os.makedirs(target, exist_ok=False)
+    except OSError as e:
+        raise Err("cannot create folder: %s" % (e.strerror or e))
+    return {"ok": True, "path": os.path.realpath(target), "name": segs[0]}
+
+
+def fs_rename(h, q, b):
+    """Rename one folder or file inside PATH."""
+    parent = os.path.realpath(os.path.expanduser(str(need(b, "path"))))
+    if not os.path.isdir(parent):
+        raise Err("folder does not exist")
+    old = str(need(b, "old")).strip()
+    new = str(need(b, "name")).strip()
+    for s in (old, new):
+        if not s or s in (".", "..") or "/" in s or "\\" in s or "\x00" in s or len(s) > 200 or (os.name == "nt" and ":" in s):
+            raise Err("invalid name")
+    src, dst = os.path.join(parent, old), os.path.join(parent, new)
+    if not os.path.exists(src):
+        raise Err("item not found")
+    if os.path.normcase(src) != os.path.normcase(dst) and os.path.exists(dst):
+        raise Err("already exists: %s" % new)
+    try:
+        os.rename(src, dst)
+    except OSError as e:
+        raise Err("cannot rename: %s" % (e.strerror or e))
+    return {"ok": True, "path": os.path.realpath(dst), "name": new}
+
+
+_FIND_SKIP = {"node_modules", ".git", "__pycache__", "venv", ".venv", "Library", ".Trash", "dist", "build", "target", "site-packages", "Pods", "DerivedData", ".cache"}
+
+
+def fs_find(h, q, b):
+    """Fast search for the built-in file browser: scope='here' (time-capped BFS inside PATH) or scope='all' (indexed Home folders + live path)."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    query = " ".join(str(q.get("q") or "").split())
+    dirs_only = q.get("dirs") == "1"
+    show_hidden = q.get("hidden") == "1"
+    scope = "all" if q.get("scope") == "all" else "here"
+    exts = _fs_exts(q.get("ext") or "")
+    if not query:
+        return {"items": [], "truncated": False, "scope": scope}
+    if scope == "all" and dirs_only:
+        searchidx.dirs_refresh()
+        rows = searchidx.folders(query, 50)
+        return {"items": [{"name": r["name"], "path": r["path"], "rel": r["short"], "dir": True, "size": 0, "mtime": 0, "proj": bool(r.get("proj"))} for r in rows],
+                "truncated": False, "scope": "all", "indexing": searchidx.dirs_busy()}
+    base = home if scope == "all" else os.path.realpath(os.path.expanduser(str(q.get("path") or home)))
+    if not os.path.isdir(base):
+        base = home
+    toks = [t.lower() for t in query.split()]
+    out, truncated, scanned, limit = [], False, 0, 60
+    deadline = time.monotonic() + 0.45
+    level = [(base, "")]
+    for depth in range(5):
+        if not level or len(out) >= limit or time.monotonic() > deadline:
+            if level and len(out) < limit:
+                truncated = True
+            break
+        nxt = []
+        for cur, rel_pre in level:
+            if scanned >= 4000 or time.monotonic() > deadline or len(out) >= limit:
+                truncated = True
+                break
+            scanned += 1
+            try:
+                with os.scandir(cur) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for e in entries:
+                n = e.name
+                if n == ".DS_Store" or (not show_hidden and n.startswith(".")):
+                    continue
+                try:
+                    is_dir = e.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                rel = (rel_pre + "/" + n) if rel_pre else n
+                hay = rel.lower()
+                if is_dir:
+                    if all(t in hay for t in toks):
+                        try:
+                            mt = int(e.stat(follow_symlinks=False).st_mtime)
+                        except OSError:
+                            mt = 0
+                        out.append({"name": n, "path": e.path, "rel": rel, "dir": True, "size": 0, "mtime": mt})
+                        if len(out) >= limit:
+                            truncated = True
+                            break
+                    if depth < 4 and n not in _FIND_SKIP:
+                        nxt.append((e.path, rel))
+                elif not dirs_only:
+                    if exts and not n.lower().endswith(exts):
+                        continue
+                    if all(t in hay for t in toks):
+                        try:
+                            st = e.stat(follow_symlinks=False)
+                            sz, mt = st.st_size, int(st.st_mtime)
+                        except OSError:
+                            sz, mt = 0, 0
+                        out.append({"name": n, "path": e.path, "rel": rel, "dir": False, "size": sz, "mtime": mt})
+                        if len(out) >= limit:
+                            truncated = True
+                            break
+        level = nxt
+    out.sort(key=lambda i: (not i["dir"], i["rel"].count("/"), i["name"].lower()))
+    return {"items": out, "truncated": truncated, "scope": scope}
 
 
 def term_read(h, q, b):
@@ -1202,6 +1404,7 @@ def session_delete(h, q, b):
     s = store.get_session(need(b, "id"))
     if s:
         chat.stop(s["id"])
+        chat.release(s["id"])
         store.delete_session(s["id"])
     return {"ok": True}
 
@@ -1562,8 +1765,84 @@ def sessions_search(h, q, b):
     return {"results": store.search(q.get("q"))}
 
 
+def chat_recall(h, q, b):
+    """An earlier chat as plain text for a chat that reads it (chatcli.py show): the user's words and the answers, tools only named.
+    The last `chars` characters (default 12000, max 60000), so a long chat costs a bounded number of tokens."""
+    s = _chat_of(q, b)
+    try:
+        n = min(60000, max(500, int(q.get("chars") or 12000)))
+    except ValueError:
+        n = 12000
+    rows = [e for e in store.history(s["id"]) if e.get("k") in ("user", "msg")]
+    text = store.transcript(rows, n + 1)
+    return {"id": s["id"], "title": s.get("title", ""), "updated": s.get("updated", 0), "folder": store.session_dir(s["id"]),
+            "cut": len(text) > n, "text": text[-n:]}
+
+
+MEM_NAME = re.compile(r"^[\w.-]{1,120}\.md$")
+
+
+def memory_list(h, q, b):
+    """The memory Claude Code keeps for every UI chat (chat.memory_dir): one .md note per fact plus the MEMORY.md index."""
+    d = chat.memory_dir()
+    items = []
+    for n in sorted(os.listdir(d)) if d and os.path.isdir(d) else []:
+        f = os.path.join(d, n)
+        if not MEM_NAME.match(n) or not os.path.isfile(f):
+            continue
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                head = fh.read(4000)
+        except OSError:
+            continue
+        m = re.search(r"^description:\s*(.+)$", head, re.M)
+        items.append({"name": n, "size": os.path.getsize(f), "mtime": os.path.getmtime(f), "index": n == "MEMORY.md",
+                      "description": (m.group(1).strip() if m else next((ln.strip("# ") for ln in head.splitlines() if ln.strip() and ln.strip() != "---"), ""))[:200]})
+    return {"enabled": bool(d), "path": d or "", "items": items}
+
+
+def memory_delete(h, q, b):
+    """Forget one note (and its line in MEMORY.md)."""
+    d = chat.memory_dir()
+    n = str(b.get("name") or "")
+    if not d or not MEM_NAME.match(n) or n == "MEMORY.md":
+        raise Err("no such memory note")
+    try:
+        os.remove(os.path.join(d, n))
+    except FileNotFoundError:
+        raise Err("no such memory note", 404)
+    idx = os.path.join(d, "MEMORY.md")
+    try:
+        with open(idx, encoding="utf-8") as f:
+            lines = f.read().splitlines(True)
+        keep = [ln for ln in lines if "(%s)" % n not in ln]
+        if len(keep) != len(lines):
+            with open(idx, "w", encoding="utf-8") as f:
+                f.write("".join(keep))
+    except OSError:
+        pass
+    return memory_list(h, q, b)
+
+
 def chat_stop(h, q, b):
     return {"stopped": chat.stop(need(b, "id"))}
+
+
+def chat_warm(h, q, b):
+    """The user is typing in a Claude Code chat: start its claude process now, so the message does not wait ~5 s for it to boot.
+    Cheap to call again (the waiting process is reused while the model, effort, mode, settings and secrets stay the same)."""
+    s = store.get_session(need(b, "id"))
+    threading.Thread(target=sqlstudio.prefetch, args=(BOX,), daemon=True).start()          # schemas ready for a message about data (any engine)
+    if not s or (b.get("engine") or s.get("engine") or "claude") in ("free", "harness"):
+        return {"warm": False}
+    mode = b.get("mode") if b.get("mode") in chat.MODES else "auto"
+    effort = b.get("effort") if b.get("effort") in chat.EFFORT else ""
+    model = str(b.get("model") or "")
+    if model and not all(c.isalnum() or c in "._-:/[]" for c in model):
+        raise Err("bad model")
+    mcp = os.path.join(store.ui_dir(), "mcp.json") if store.ui_mcp().get("mcpServers") else None
+    threading.Thread(target=lambda: chat.warm(s, model, effort, mode, extra_env=BOX.get_all(), mcp=mcp), daemon=True).start()
+    return {"warm": True}
 
 
 def chat_hint(h, q, b):
@@ -1682,17 +1961,23 @@ def mentions(s, text, engine="claude"):
         w = store.get_work(wid)
         if w:
             out.append(store.work_brief(w))
+    note = ""
     try:
-        brief = sqlstudio.chat_brief(BOX, text, engine)                       # @data:<connection>: schema + how to query and draw, only when asked for
+        picked = sqlstudio.mentioned(text)                                  # @data:<connection>: schema + how to query and draw
+        if not picked:                                                      # no @data: a message about data gets its source by itself (once per chat)
+            picked = sqlstudio.auto_pick(text, () if engine == "free" else (s.get("data") or []))
+            if picked:
+                note = "Data Studio context: %s (schema and how to query it). Type @data:<name> to choose another source." % ", ".join(c["name"] for c in picked)
+        brief = sqlstudio.chat_brief(BOX, text, engine, cons=picked) if picked else ""
     except Exception as e:                                                  # a broken connection never blocks the message
-        brief = "[Data source could not be loaded: %s]" % str(e)[:200]
+        picked, brief = [], "[Data source could not be loaded: %s]" % str(e)[:200]
     if brief:
         out.append(brief)
-        ids = [c["id"] for c in sqlstudio.mentioned(text)]
+        ids = list(dict.fromkeys((s.get("data") or []) + [c["id"] for c in picked]))
         if ids and ids != s.get("data"):
             store.update_session(s["id"], data=ids)                          # the harness offers its sql tool only in chats that asked for data
     more = sources.resolve(text, store.session_dir(s["id"])) + sources.file_mentions(text, store.session_dir(s["id"])) + sources.folder_mentions(text, store.session_dir(s["id"]))
-    return (("\n\n" + "\n\n".join(out)) if out else "") + more, tools
+    return (("\n\n" + "\n\n".join(out)) if out else "") + more, tools, note
 
 
 def works_sources(h, q, b):
@@ -1749,7 +2034,7 @@ def chat_send(h, q, b):
         if t and tid not in (s.get("themes") or []):                         # a theme already given in this chat stays in its context
             prompt += "\n\n" + store.theme_prompt(t)
             store.update_session(s["id"], themes=(s.get("themes") or []) + [tid])
-    more, tools = mentions(s, text, engine)
+    more, tools, note = mentions(s, text, engine)
     prompt += more
     if chat.active(s["id"]):
         raise Err("this chat is still answering", 409)
@@ -1772,8 +2057,13 @@ def chat_send(h, q, b):
         add = [t for t in tools if t in known and t not in (s.get("mcp") or [])]
         if add:
             s = dict(s, mcp=list(s.get("mcp") or []) + add)
-    if not chat.start(s, prompt, model, effort, mode, extra_env=BOX.get_all(), mcp=mcp, engine=engine, files=names):       # runs on in the background, whoever listens
+    run = chat.start(s, prompt, model, effort, mode, extra_env=BOX.get_all(), mcp=mcp, engine=engine, files=names)       # runs on in the background, whoever listens
+    if not run:
         raise Err("this chat is still answering", 409)
+    if note:                                                                      # the page shows which data source the message took along
+        ev = {"k": "note", "text": note, "data": True}
+        store.append(s["id"], ev)
+        run.add(ev)
     return _sse(h, s["id"])
 
 
@@ -1930,6 +2220,109 @@ def spaces_mine(h, q, b):
             if isinstance(t, str) and t != chatshare.TAG:
                 count[t] = count.get(t, 0) + 1
     return {"items": items, "tags": [t for t, _ in sorted(count.items(), key=lambda kv: (-kv[1], kv[0]))][:12]}     # tags I already use, most used first
+
+
+# ---------- dashboards (aihubui/dashboards.py): made by a chat from Data Studio queries, shown in the sidebar, published, refreshed by a work
+
+def _dash_out(m):
+    return dict(m, url="d/%s/%s/index.html?v=%d" % (m["id"], sig("d:" + m["id"]), int(m.get("refreshed") or 0)))
+
+
+def _dash(b, key="id"):
+    m = dashboards.get(need(b, key))
+    if not m:
+        raise Err("no such dashboard", 404)
+    return m
+
+
+def dash_list(h, q, b):
+    return {"items": [_dash_out(m) for m in dashboards.items()]}
+
+
+def dash_get(h, q, b):
+    m = _dash(q)
+    w = store.get_work(m["work"]) if m.get("work") else None
+    return {"dashboard": _dash_out(m), "work": {"id": w["id"], "title": w["title"], "enabled": w["enabled"]} if w else None}
+
+
+def dash_save(h, q, b):
+    """A chat saves a dashboard (sqlcli.py dash save): {title, html, queries: [{name, conn, sql, limit?}], description?, chat?, id?}."""
+    try:
+        m = dashboards.save(BOX, b.get("title"), need(b, "html"), b.get("queries"), str(b.get("chat") or ""), b.get("description") or "", str(b.get("id") or ""))
+    except ValueError as e:
+        raise Err(str(e))
+    return {"dashboard": _dash_out(m)}
+
+
+def _dash_publish(m, b):
+    sp = m.get("space") or {}
+    name = str(b.get("name") or sp.get("name") or "").strip().lower() or (re.sub(r"[^a-z0-9]+", "-", m["title"].lower()).strip("-")[:50] or "dashboard")
+    vis = b.get("visibility") if b.get("visibility") in ("private", "public") else sp.get("visibility") or "private"
+    d = dashboards.folder(m["id"])
+    tmp = tempfile.mkdtemp(prefix="aihub-dash-")
+    try:
+        r = _space_send(os.path.join(d, "index.html"), d, tmp, {"name": name, "kind": "dashboard", "title": m["title"], "visibility": vis,
+                                                                "tags": b.get("tags") if b.get("tags") is not None else sp.get("tags", "dashboard")}, "index.html")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    space = {"name": name, "url": r.get("url") or "", "ref": (r.get("space") or {}).get("ref") or "", "visibility": vis, "at": time.time()}
+    return dashboards.set_fields(m["id"], space=space), space
+
+
+def dash_refresh(h, q, b):
+    """Run the queries again; `publish` also sends the new version to its Space (the first publish needs one from the page)."""
+    m = _dash(b)
+    try:
+        m = dashboards.refresh(BOX, m["id"])
+    except ValueError as e:
+        raise Err(str(e))
+    space = None
+    if b.get("publish") and not m.get("errors"):
+        m, space = _dash_publish(m, {})
+    return {"dashboard": _dash_out(m), "space": space}
+
+
+def dash_publish(h, q, b):
+    """Publish the dashboard as it is now as a Space: {id, name?, visibility?, tags?}. The same name later = a new revision."""
+    m, space = _dash_publish(_dash(b), b)
+    return {"dashboard": _dash_out(m), "space": space}
+
+
+def dash_schedule(h, q, b):
+    """Refresh on a schedule: a work (Start: schedule -> Refresh dashboard), made once and updated after. {id, schedule, publish?, off?}."""
+    m = _dash(b)
+    w = store.get_work(m["work"]) if m.get("work") else None
+    if b.get("off"):
+        if w:
+            w["enabled"] = False
+            store.save_work(w)
+            ENGINE.sync()
+        return {"dashboard": _dash_out(dashboards.set_fields(m["id"], schedule="")), "work": w and {"id": w["id"], "enabled": False}}
+    sched = need(b, "schedule").strip()
+    try:
+        W.parse_schedule(sched)
+    except ValueError as e:
+        raise Err(str(e))
+    publish = bool(b.get("publish"))
+    if publish and not m.get("space"):
+        raise Err("publish it to a Space once first; then each refresh can update it")
+    nodes = [{"id": "start", "type": "start.cron", "x": 80, "y": 140, "label": "Schedule", "config": {"schedule": sched, "text": "refresh"}},
+             {"id": "refresh", "type": "dash.refresh", "x": 360, "y": 140, "label": "Refresh dashboard", "config": {"dashboard": m["id"], "publish": publish}}]
+    w = store.save_work({"id": (w or {}).get("id") or "", "title": ("Refresh: " + m["title"])[:80], "enabled": True, "nodes": nodes,
+                         "edges": [{"from": "start", "to": "refresh"}], "description": "Refreshes the dashboard %s from Data Studio%s." % (m["title"], " and publishes it" if publish else "")})
+    ENGINE.sync()
+    m = dashboards.set_fields(m["id"], work=w["id"], schedule=sched, auto_publish=publish)
+    return {"dashboard": _dash_out(m), "work": {"id": w["id"], "title": w["title"], "enabled": True}}
+
+
+def dash_delete(h, q, b):
+    m = _dash(b)
+    if m.get("work") and store.get_work(m["work"]):
+        W.drop_work(m["work"])
+        BOX.remove_prefix("node:%s:" % m["work"])
+        ENGINE.sync()
+    dashboards.delete(m["id"])
+    return {"ok": True}
 
 
 def prefs_get(h, q, b):
@@ -2377,7 +2770,8 @@ def sql_run(h, q, b):
         limit = 1000
     rid = str(b.get("run") or "")[:40] or None
     return _sql_call({"action": "query", "sql": need(b, "sql"), "limit": limit, "params": sqlstudio.coerce_params(b.get("params")),
-                                "catalog": str(b.get("catalog") or "")[:200], "schema": str(b.get("schema") or "")[:200]}, b, 300, rid)
+                                "catalog": str(b.get("catalog") or "")[:200], "schema": str(b.get("schema") or "")[:200],
+                                "force_ro": bool(b.get("readonly"))}, b, 300, rid)
 
 
 def sql_import(h, q, b):
@@ -2464,6 +2858,21 @@ def sql_ask(h, q, b):
         raise Err(str(e))
     except RuntimeError as e:
         raise Err("Magic SQL: %s" % e, 502)
+
+
+def sql_chat(h, q, b):
+    """Data Studio chat: op = list | get | delete | rename | mark | send | retry."""
+    op = str(b.get("op") or "")
+    try:
+        if op == "send":
+            return sqlstudio.chat_send(BOX, b)
+        if op == "retry":
+            return sqlstudio.chat_retry(BOX, b)
+        return sqlstudio.chat_op(op, b)
+    except ValueError as e:
+        raise Err(str(e))
+    except RuntimeError as e:
+        raise Err("AI: %s" % e, 502)
 
 
 def sql_cancel(h, q, b):
@@ -3322,9 +3731,250 @@ def works_mentions(h, q, b):
     return {"items": items}
 
 
+# ---------- S3 Browser: stdlib multi-connection S3-compatible object storage (s3studio.py)
+
+def _s3x(fn):
+    def w(h, q, b):
+        try:
+            return fn(h, q, b)
+        except PermissionError as e:
+            raise Err(str(e), 403)
+        except ValueError as e:
+            raise Err(str(e), 400)
+        except s3studio.S3Error as e:
+            raise Err(str(e), e.status if 400 <= e.status < 600 else 502, code=e.code)
+    return w
+
+
+def s3_connections(h, q, b):
+    return {"connections": s3studio.connections(), "providers": s3studio.PROVIDERS}
+
+
+def s3_save(h, q, b):
+    return {"connection": s3studio.save(BOX, need(b, "connection", dict))}
+
+
+def s3_delete(h, q, b):
+    s3studio.delete(BOX, need(b, "id"))
+    return {"ok": True}
+
+
+def s3_test(h, q, b):
+    return s3studio.test_connection(BOX, need(b, "connection", dict))
+
+
+def s3_buckets(h, q, b):
+    return s3studio.list_buckets(BOX, need(b, "id"), refresh=bool(b.get("refresh")))
+
+
+def s3_bucket_create(h, q, b):
+    return s3studio.create_bucket(BOX, need(b, "id"), need(b, "bucket"))
+
+
+def s3_bucket_delete(h, q, b):
+    return s3studio.delete_bucket(BOX, need(b, "id"), need(b, "bucket"))
+
+
+def s3_list(h, q, b):
+    return s3studio.list_objects(
+        BOX, need(b, "id"), need(b, "bucket"),
+        prefix=str(b.get("prefix") or ""),
+        token=str(b.get("token") or ""),
+        max_keys=b.get("max_keys") or 1000,
+        delimiter="/" if b.get("delimiter", "/") else "",
+        refresh=bool(b.get("refresh")),
+        show_markers=bool(b.get("show_markers")),
+    )
+
+
+def s3_head(h, q, b):
+    return s3studio.head_object(BOX, need(b, "id"), need(b, "bucket"), need(b, "key"))
+
+
+def s3_meta(h, q, b):
+    return s3studio.update_metadata(
+        BOX, need(b, "id"), need(b, "bucket"), need(b, "key"),
+        content_type=str(b.get("content_type") or ""),
+        metadata=b.get("metadata") if isinstance(b.get("metadata"), dict) else {},
+        cache_control=str(b.get("cache_control") or ""),
+        content_disposition=str(b.get("content_disposition") or ""),
+    )
+
+
+def s3_preview(h, q, b):
+    return s3studio.preview_object(BOX, need(b, "id"), need(b, "bucket"), need(b, "key"), max_bytes=b.get("max_bytes") or 262144)
+
+
+def s3_put(h, q, b):
+    return s3studio.put_text(BOX, need(b, "id"), need(b, "bucket"), need(b, "key"), b.get("text") or "", content_type=str(b.get("content_type") or ""))
+
+
+def s3_mkdir(h, q, b):
+    return s3studio.mkdir(BOX, need(b, "id"), need(b, "bucket"), need(b, "prefix"))
+
+
+def s3_delete_objects(h, q, b):
+    keys = b.get("keys") if isinstance(b.get("keys"), list) else []
+    prefixes = b.get("prefixes") if isinstance(b.get("prefixes"), list) else []
+    return s3studio.delete_objects(BOX, need(b, "id"), need(b, "bucket"), keys=keys, prefixes=prefixes)
+
+
+def s3_copy(h, q, b):
+    items = b.get("items") if isinstance(b.get("items"), list) else []
+    if not items:
+        raise Err("nothing to copy")
+    src_cid = need(b, "src_id")
+    src_bucket = need(b, "src_bucket")
+    dst_cid = str(b.get("dst_id") or src_cid)
+    dst_bucket = need(b, "dst_bucket")
+    dst_prefix = str(b.get("dst_prefix") or "")
+    move = bool(b.get("move"))
+    # Run in background job for folders or >10 items or cross-connection so UI gets live speed & cancel
+    if b.get("async") or src_cid != dst_cid or len(items) > 10 or any(it.get("dir") for it in items):
+        return {"ok": True, "async": True, "job": s3studio.start_copy_job(BOX, src_cid, src_bucket, items, dst_cid, dst_bucket, dst_prefix=dst_prefix, move=move)}
+    return s3studio.copy_or_move(BOX, src_cid, src_bucket, items, dst_cid, dst_bucket, dst_prefix=dst_prefix, move=move)
+
+
+def s3_rename(h, q, b):
+    return s3studio.rename_item(BOX, need(b, "id"), need(b, "bucket"), need(b, "key"), need(b, "name"), is_dir=bool(b.get("dir")))
+
+
+def s3_presign(h, q, b):
+    return s3studio.presign_url(BOX, need(b, "id"), need(b, "bucket"), need(b, "key"), method=str(b.get("method") or "GET"), expires=b.get("expires") or 3600)
+
+
+def s3_stats(h, q, b):
+    return s3studio.folder_stats(BOX, need(b, "id"), need(b, "bucket"), prefix=str(b.get("prefix") or ""))
+
+
+def s3_find(h, q, b):
+    return s3studio.find_objects(
+        BOX, str(b.get("id") or ""),
+        bucket=str(b.get("bucket") or ""),
+        prefix=str(b.get("prefix") or ""),
+        q=str(b.get("q") or ""),
+        scope=str(b.get("scope") or "bucket"),
+        limit=b.get("limit") or 200,
+        refresh=bool(b.get("refresh")),
+    )
+
+
+def s3_index(h, q, b):
+    return s3studio.index_status(BOX, need(b, "id"), need(b, "bucket"), refresh=bool(b.get("refresh")))
+
+
+def s3_local_upload(h, q, b):
+    paths = b.get("paths") if isinstance(b.get("paths"), list) else []
+    if not paths:
+        raise Err("select at least one local file or folder")
+    return {"ok": True, "job": s3studio.start_local_upload(BOX, need(b, "id"), need(b, "bucket"), str(b.get("prefix") or ""), paths)}
+
+
+def s3_local_download(h, q, b):
+    items = b.get("items") if isinstance(b.get("items"), list) else []
+    if not items:
+        raise Err("select at least one item to download")
+    return {"ok": True, "job": s3studio.start_local_download(BOX, need(b, "id"), need(b, "bucket"), items, need(b, "dir"))}
+
+
+def s3_jobs(h, q, b):
+    return {"ok": True, "jobs": s3studio.list_jobs()}
+
+
+def s3_job_cancel(h, q, b):
+    return {"ok": s3studio.cancel_job(need(b, "id"))}
+
+
+def s3_upload(h, q):
+    """Streaming raw binary upload directly to S3 (no base64, automatic concurrent multipart >16MB)."""
+    cid = str(q.get("id") or "").strip()
+    bucket = str(q.get("bucket") or "").strip()
+    key = str(q.get("key") or "").lstrip("/")
+    if not cid or not bucket or not key:
+        raise Err("missing id, bucket, or key")
+    length = h._length()
+    ct = str(q.get("content_type") or h.headers.get("Content-Type") or "")
+    try:
+        res = s3studio.upload_stream(BOX, cid, bucket, key, h.rfile, length, content_type=ct)
+        h._unread = False
+        return res
+    except PermissionError as e:
+        raise Err(str(e), 403)
+    except ValueError as e:
+        raise Err(str(e), 400)
+    except s3studio.S3Error as e:
+        raise Err(str(e), e.status if 400 <= e.status < 600 else 502, code=e.code)
+
+
+def _s3_stream(h, q, inline=False):
+    cid = str(q.get("id") or "").strip()
+    bucket = str(q.get("bucket") or "").strip()
+    key = str(q.get("key") or "").lstrip("/")
+    if not cid or not bucket or not key:
+        raise Err("missing id, bucket, or key")
+    rng = h.headers.get("Range")
+    st, rh, resp, release = s3studio.stream_object(BOX, cid, bucket, key, range_header=rng)
+    ok = True
+    try:
+        if not (200 <= st < 300):
+            body = resp.read()
+            code, msg = s3studio._parse_xml_error(st, body)
+            raise Err(msg, st if 400 <= st < 600 else 502, code=code)
+        ctype = rh.get("content-type") or mimetypes.guess_type(key)[0] or "application/octet-stream"
+        name = key.rsplit("/", 1)[-1] or "object"
+        disp = "inline" if inline else "attachment; filename*=UTF-8''" + quote(name)
+        extra = {"Content-Disposition": disp, "Accept-Ranges": "bytes", "Content-Security-Policy": "sandbox"}
+        if "content-range" in rh:
+            extra["Content-Range"] = rh["content-range"]
+        if "etag" in rh:
+            extra["ETag"] = rh["etag"]
+        clen = int(rh.get("content-length") or 0)
+        h._head(st, ctype, clen, extra)
+        if h.command != "HEAD":
+            while True:
+                chunk = resp.read(s3studio.STREAM_CHUNK)
+                if not chunk:
+                    break
+                h.wfile.write(chunk)
+    except BaseException:
+        ok = False
+        raise
+    finally:
+        release(ok)
+    return None
+
+
+def s3_download(h, q, b):
+    return _s3_stream(h, q, inline=False)
+
+
+def s3_raw(h, q, b):
+    return _s3_stream(h, q, inline=True)
+
+
+def s3_zip(h, q, b):
+    cid = str(q.get("id") or "").strip()
+    bucket = str(q.get("bucket") or "").strip()
+    try:
+        items = json.loads(str(q.get("items") or "[]"))
+    except ValueError:
+        raise Err("bad items")
+    if not cid or not bucket or not isinstance(items, list) or not items:
+        raise Err("missing id, bucket, or items")
+    tmp, name = s3studio.build_zip(BOX, cid, bucket, items)
+    try:
+        h._send_file(tmp, "application/zip", {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(name), "Content-Security-Policy": "sandbox"})
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return None
+
+
 ROUTES = {
     ("GET", "boot"): boot, ("GET", "models"): models_now, ("GET", "brand"): brand, ("GET", "packages"): packages, ("GET", "search"): search, ("GET", "spot/hub"): spot_hub, ("GET", "spot/pkg"): spot_pkg, ("GET", "spot/folders"): spot_folders, ("GET", "info"): info,
-    ("POST", "install"): install, ("POST", "term/start"): term_start, ("GET", "term/read"): term_read, ("GET", "fs/list"): fs_list, ("POST", "fs/pick"): fs_pick, ("POST", "term/write"): term_write, ("POST", "uninstall"): _simple("uninstall", flags=("--force",)), ("POST", "update"): update_all,
+    ("POST", "install"): install, ("POST", "term/start"): term_start, ("GET", "term/read"): term_read, ("GET", "fs/list"): fs_list, ("POST", "fs/pick"): fs_pick, ("POST", "fs/mkdir"): fs_mkdir, ("POST", "fs/rename"): fs_rename, ("GET", "fs/find"): fs_find, ("POST", "term/write"): term_write, ("POST", "uninstall"): _simple("uninstall", flags=("--force",)), ("POST", "update"): update_all,
     ("POST", "enable"): _simple("enable", flags=("--yes",)), ("POST", "disable"): _simple("disable"),
     ("GET", "services"): services, ("POST", "services/action"): service_action, ("GET", "services/logs"): service_logs,
     ("PUT", "services/env"): service_env,
@@ -3335,8 +3985,8 @@ ROUTES = {
     ("POST", "knowledge/delete"): note_delete, ("POST", "knowledge/pull"): knowledge_pull,
     ("GET", "sessions"): sessions, ("POST", "sessions"): session_new, ("GET", "sessions/get"): session_get,
     ("POST", "sessions/update"): session_update, ("POST", "sessions/delete"): session_delete, ("POST", "sessions/delmsg"): session_delmsg, ("POST", "folders"): folders,
-    ("GET", "files"): files, ("GET", "files/content"): file_get, ("PUT", "files/content"): file_put, ("POST", "files/vscode"): open_vscode, ("POST", "files/reveal"): reveal_file, ("POST", "files/new"): file_new, ("POST", "files/rename"): file_rename, ("POST", "files/copy"): file_copy, ("POST", "files/delete"): file_delete, ("POST", "files/upload"): file_upload, ("GET", "files/zip"): file_zip, ("GET", "files/diff"): file_diff, ("GET", "files/changes"): file_changes, ("GET", "git/info"): git_info, ("GET", "git/log"): git_log, ("GET", "git/commit"): git_commit, ("GET", "git/file"): git_file, ("GET", "sessions/search"): sessions_search, ("GET", "mcp/free"): mcp_free, ("POST", "mcp/settings"): mcp_settings, ("GET", "update"): update_status, ("POST", "update/check"): update_check, ("POST", "update/apply"): update_act, ("POST", "mcp/test"): mcp_test, ("GET", "free/models"): free_models, ("POST", "chat"): chat_send, ("POST", "chat/stop"): chat_stop, ("POST", "chat/hint"): chat_hint, ("POST", "chat/agent_stop"): chat_agent_stop, ("POST", "chat/btw"): chat_btw, ("POST", "chat/permit"): chat_permit, ("GET", "harness/memory"): harness_memory, ("PUT", "harness/memory"): harness_memory_put, ("POST", "chat/card"): chat_card, ("POST", "chat/attach"): chat_attach, ("POST", "sessions/branch"): session_branch, ("GET", "sessions/export"): chat_export, ("POST", "sessions/share"): chat_share, ("GET", "sessions/shared"): chats_shared, ("POST", "sessions/import"): chat_import, ("POST", "sessions/rewind"): session_rewind,
-    ("GET", "themes"): themes_list, ("POST", "themes/save"): theme_save, ("POST", "themes/delete"): theme_delete, ("GET", "usage"): usage_get, ("GET", "usage/sessions"): usage_sessions, ("GET", "usage/session"): usage_session, ("POST", "spaces/publish"): space_publish, ("GET", "spaces"): spaces_mine, ("GET", "prefs"): prefs_get, ("PUT", "prefs"): prefs_put, ("GET", "slash"): slash,
+    ("GET", "files"): files, ("GET", "files/content"): file_get, ("PUT", "files/content"): file_put, ("POST", "files/vscode"): open_vscode, ("POST", "files/reveal"): reveal_file, ("POST", "files/new"): file_new, ("POST", "files/rename"): file_rename, ("POST", "files/copy"): file_copy, ("POST", "files/delete"): file_delete, ("POST", "files/upload"): file_upload, ("GET", "files/zip"): file_zip, ("GET", "files/diff"): file_diff, ("GET", "files/changes"): file_changes, ("GET", "git/info"): git_info, ("GET", "git/log"): git_log, ("GET", "git/commit"): git_commit, ("GET", "git/file"): git_file, ("GET", "sessions/search"): sessions_search, ("GET", "chat/recall"): chat_recall, ("GET", "memory"): memory_list, ("POST", "memory/delete"): memory_delete, ("GET", "mcp/free"): mcp_free, ("POST", "mcp/settings"): mcp_settings, ("GET", "update"): update_status, ("POST", "update/check"): update_check, ("POST", "update/apply"): update_act, ("POST", "mcp/test"): mcp_test, ("GET", "free/models"): free_models, ("POST", "chat"): chat_send, ("POST", "chat/stop"): chat_stop, ("POST", "chat/warm"): chat_warm, ("POST", "chat/hint"): chat_hint, ("POST", "chat/agent_stop"): chat_agent_stop, ("POST", "chat/btw"): chat_btw, ("POST", "chat/permit"): chat_permit, ("GET", "harness/memory"): harness_memory, ("PUT", "harness/memory"): harness_memory_put, ("POST", "chat/card"): chat_card, ("POST", "chat/attach"): chat_attach, ("POST", "sessions/branch"): session_branch, ("GET", "sessions/export"): chat_export, ("POST", "sessions/share"): chat_share, ("GET", "sessions/shared"): chats_shared, ("POST", "sessions/import"): chat_import, ("POST", "sessions/rewind"): session_rewind,
+    ("GET", "themes"): themes_list, ("POST", "themes/save"): theme_save, ("POST", "themes/delete"): theme_delete, ("GET", "usage"): usage_get, ("GET", "usage/sessions"): usage_sessions, ("GET", "usage/session"): usage_session, ("POST", "spaces/publish"): space_publish, ("GET", "dash"): dash_list, ("GET", "dash/get"): dash_get, ("POST", "dash/save"): dash_save, ("POST", "dash/refresh"): dash_refresh, ("POST", "dash/publish"): dash_publish, ("POST", "dash/schedule"): dash_schedule, ("POST", "dash/delete"): dash_delete, ("GET", "spaces"): spaces_mine, ("GET", "prefs"): prefs_get, ("PUT", "prefs"): prefs_put, ("GET", "slash"): slash,
     ("GET", "works"): works, ("GET", "works/get"): work_get, ("POST", "works/save"): work_save, ("POST", "works/delete"): work_delete,
     ("POST", "works/enable"): work_enable, ("GET", "works/nodes"): work_nodes, ("GET", "works/presets"): presets_list, ("GET", "works/credentials"): credentials_list, ("POST", "works/credentials/save"): credentials_save, ("POST", "works/credentials/delete"): credentials_delete, ("POST", "works/presets/save"): presets_save, ("POST", "works/presets/delete"): presets_delete, ("POST", "nodes/run"): node_run, ("POST", "works/env/check"): env_check, ("POST", "works/env/install"): env_install, ("GET", "works/env/job"): env_job, ("POST", "works/env/cancel"): env_cancel, ("GET", "works/envs"): env_list, ("POST", "works/magic"): work_magic, ("POST", "works/try"): work_try, ("GET", "works/try/status"): work_try_status, ("GET", "works/chatruns"): work_chat_runs, ("GET", "works/active"): work_active, ("GET", "works/files"): work_files, ("POST", "works/open"): work_open, ("POST", "works/rerun"): work_rerun, ("POST", "works/stop"): work_stop, ("GET", "works/log"): work_log, ("GET", "project/info"): project_info, ("POST", "works/generate"): work_generate, ("POST", "works/make"): work_make, ("POST", "works/restore"): work_restore, ("POST", "works/rename"): work_rename, ("POST", "works/generate/start"): work_generate_start, ("GET", "works/generate/status"): work_generate_status, ("POST", "works/run"): work_run, ("GET", "works/runs"): work_runs, ("POST", "works/export"): work_export, ("GET", "works/export-info"): work_export_info, ("GET", "works/samples"): work_samples, ("GET", "works/workflows"): work_workflows, ("POST", "works/import"): work_import,
     ("GET", "works/run"): work_run_get, ("GET", "nodes/local"): nodes_local, ("GET", "nodes/starter"): nodes_starter, ("POST", "nodes/save"): nodes_save, ("POST", "nodes/delete"): nodes_delete,
@@ -3344,7 +3994,7 @@ ROUTES = {
     ("GET", "sql/connections"): sql_connections, ("POST", "sql/save"): sql_save, ("POST", "sql/delete"): sql_delete, ("POST", "sql/test"): sql_test, ("POST", "sql/tables"): sql_tables,
     ("GET", "sql/files"): sql_files, ("POST", "sql/file/save"): sql_file_save, ("POST", "sql/file/delete"): sql_file_delete, ("POST", "sql/file/run"): sql_file_run,
     ("POST", "jupyter/normalize"): lambda h, q, b: jupyter.normalize_url(b.get("url"), str(b.get("kind") or "server")),
-    ("POST", "sql/columns"): sql_columns, ("POST", "sql/import"): sql_import, ("POST", "sql/run"): sql_run, ("POST", "sql/cancel"): sql_cancel, ("POST", "sql/ai/context"): sql_ai_context, ("POST", "sql/ai/query"): sql_ai_query, ("POST", "sql/ask"): sql_ask, ("POST", "sql/sample"): sql_sample, ("GET", "sql/drivers"): sql_drivers,
+    ("POST", "sql/columns"): sql_columns, ("POST", "sql/import"): sql_import, ("POST", "sql/run"): sql_run, ("POST", "sql/cancel"): sql_cancel, ("POST", "sql/ai/context"): sql_ai_context, ("POST", "sql/ai/query"): sql_ai_query, ("POST", "sql/ask"): sql_ask, ("POST", "sql/chat"): sql_chat, ("POST", "sql/sample"): sql_sample, ("GET", "sql/drivers"): sql_drivers,
     ("GET", "jupyter/servers"): _jx(jup_servers), ("POST", "jupyter/save"): _jx(jup_save), ("POST", "jupyter/delete"): _jx(jup_delete), ("POST", "jupyter/test"): _jx(jup_test), ("POST", "jupyter/local"): _jx(jup_local),
     ("POST", "jupyter/ls"): _jx(jup_ls), ("POST", "jupyter/file/get"): _jx(jup_file_get), ("POST", "jupyter/file/put"): _jx(jup_file_put), ("POST", "jupyter/mpoll"): _jx(jup_mpoll), ("POST", "jupyter/file/new"): _jx(jup_file_new),
     ("POST", "jupyter/file/rename"): _jx(jup_file_rename), ("POST", "jupyter/file/delete"): _jx(jup_file_delete), ("POST", "jupyter/file/copy"): _jx(jup_file_copy), ("POST", "jupyter/kernelspecs"): _jx(jup_kernelspecs),
@@ -3356,6 +4006,15 @@ ROUTES = {
     ("POST", "jupyter/run/stop"): _jx(jup_run_stop), ("POST", "jupyter/expose"): _jx(jup_expose),
     ("GET", "auth"): auth_status, ("GET", "suite/busy"): suite_busy, ("POST", "auth/check"): auth_check, ("POST", "auth/login"): auth_login,
     ("GET", "secrets"): secrets_list, ("PUT", "secrets"): secret_put, ("POST", "secrets/remove"): secret_remove,
+    ("GET", "s3/connections"): s3_connections, ("POST", "s3/save"): _s3x(s3_save), ("POST", "s3/delete"): _s3x(s3_delete), ("POST", "s3/test"): _s3x(s3_test),
+    ("POST", "s3/buckets"): _s3x(s3_buckets), ("POST", "s3/bucket/create"): _s3x(s3_bucket_create), ("POST", "s3/bucket/delete"): _s3x(s3_bucket_delete),
+    ("POST", "s3/list"): _s3x(s3_list), ("POST", "s3/head"): _s3x(s3_head), ("POST", "s3/meta"): _s3x(s3_meta), ("POST", "s3/preview"): _s3x(s3_preview),
+    ("POST", "s3/put"): _s3x(s3_put), ("POST", "s3/mkdir"): _s3x(s3_mkdir), ("POST", "s3/delete_objects"): _s3x(s3_delete_objects),
+    ("POST", "s3/copy"): _s3x(s3_copy), ("POST", "s3/rename"): _s3x(s3_rename), ("POST", "s3/presign"): _s3x(s3_presign),
+    ("POST", "s3/stats"): _s3x(s3_stats), ("POST", "s3/find"): _s3x(s3_find), ("POST", "s3/index"): _s3x(s3_index),
+    ("POST", "s3/local/upload"): _s3x(s3_local_upload), ("POST", "s3/local/download"): _s3x(s3_local_download),
+    ("GET", "s3/jobs"): s3_jobs, ("POST", "s3/job/cancel"): _s3x(s3_job_cancel),
+    ("GET", "s3/download"): _s3x(s3_download), ("GET", "s3/raw"): _s3x(s3_raw), ("GET", "s3/zip"): _s3x(s3_zip),
 }
 
 
@@ -3404,7 +4063,7 @@ def _stop_children():
     """Stop what this server started in process groups of their own: local Jupyter servers (with their kernels) and pooled MCP servers.
     Nothing else ends them: `aihub run` stops and restarts the UI with SIGTERM, and a restart execs or exits in place, so every restart
     used to leave another set running."""
-    for f in (jupyter.local_stop_all, mcpclient.shutdown):
+    for f in (jupyter.local_stop_all, mcpclient.shutdown, chat.shutdown):
         try:
             f()
         except Exception:

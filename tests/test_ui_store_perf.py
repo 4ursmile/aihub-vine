@@ -1,4 +1,5 @@
 """aihub-ui store/chat: slim sessions.json with side files, tail history, cached counts, stop before claude, env filter."""
+import io
 import json
 import os
 import shutil
@@ -168,7 +169,7 @@ class ChatTurn(Base):
             returncode = 0
             stdin = mock.Mock()
             stderr = mock.Mock(readlines=lambda: [])
-            stdout = lines
+            stdout = io.StringIO("".join(lines))
 
             def poll(self): return 0
             def wait(self, timeout=None): return 0

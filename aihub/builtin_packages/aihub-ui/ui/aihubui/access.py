@@ -18,7 +18,7 @@ import time
 SERVICES = [                                    # key, title, front-door path prefixes, menu entries of the page it hides
     ("chat", "AI chats", ("/api/chat", "/api/harness/"), ()),
     ("works", "Works (flows and schedules)", ("/api/works", "/api/nodes/"), ("works",)),
-    ("data", "Data Studio", ("/api/sql/",), ("sql",)),
+    ("data", "Data Studio & S3", ("/api/sql/", "/api/s3/"), ("sql", "s3")),
     ("notebooks", "Notebooks and Jupyter", ("/api/jupyter/", "/jupyter", "/nbframe/"), ("notebook",)),
     ("packages", "Packages, services and MCP", ("/api/install", "/api/uninstall", "/api/enable", "/api/disable", "/api/services", "/api/mcp", "/api/term/"),
      ("packages", "services", "mcp")),

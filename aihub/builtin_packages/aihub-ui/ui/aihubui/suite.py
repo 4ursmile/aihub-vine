@@ -49,7 +49,7 @@ import urllib.request
 from collections import OrderedDict
 
 from . import access, preload, suitedata
-from .webconst import CSP, GZIP_EXT, PUB_DIR, PUB_PREFIX, STATIC, STATIC_TYPES
+from .webconst import CSP, GZIP_EXT, PUB_DIR, PUB_PREFIX, STATIC, STATIC_TYPES, asset_ok
 
 UI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER_PY = os.path.join(UI_DIR, "server.py")
@@ -1104,7 +1104,7 @@ class App:
         if p.startswith("/hub/"):
             return await self.hub_page(req, reader, w)
         raw, sess = self.session(req)
-        if p.startswith("/w/"):
+        if p.startswith(("/w/", "/d/")):                         # a chat's files / a dashboard: signed paths, routed to the person's server
             key = "/".join(p.split("/", 4)[:4])
             name = sess["u"] if sess else self.s.wmap.get(key)
             if not name:
@@ -1172,7 +1172,10 @@ class App:
         if req.method not in ("GET", "HEAD"):
             return self.send(w, req, 405, b"", "text/plain")
         rootr = os.path.realpath(root)
-        p = os.path.realpath(os.path.join(rootr, urllib.parse.unquote(rel)))
+        rel = urllib.parse.unquote(rel)
+        if not asset_ok(rel, public=public):                   # web assets only: never the service's code, notes or dotfiles
+            return self.send(w, req, 404, b"not found", "text/plain", csp=None)
+        p = os.path.realpath(os.path.join(rootr, rel))
         if not (p == rootr or p.startswith(rootr + os.sep)) or not os.path.isfile(p):
             return self.send(w, req, 404, b"not found", "text/plain", csp=None)
         ext = os.path.splitext(p)[1].lower()

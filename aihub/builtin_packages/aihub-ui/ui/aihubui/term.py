@@ -4,6 +4,7 @@ This is not a shell. The page can only start an install of validated package nam
 process, resize it, or stop it. Output is kept in memory (last MAX bytes) and read with a position, so a reload of the page loses nothing."""
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -62,6 +63,7 @@ class Term:
                 return
         # No pseudo-terminal (Windows): the child gets pipes, this class does the line editing and the echo a terminal would do.
         self.pipe, self.line = True, bytearray()
+        self.history, self.hpos, self.hsaved = [], -1, ""
         kw = {}
         if os.name == "nt":
             kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -142,16 +144,48 @@ class Term:
         except OSError:
             pass
 
+    def _replace_line(self, text):
+        cur = self.line.decode("utf-8", "ignore")
+        if cur:
+            self._erase(len(cur))
+        if text:
+            b = text.encode("utf-8")
+            self.line = bytearray(b)
+            self._echo(b)
+
     def _write_pipe(self, data):
-        """Typed keys -> a line editor: echo what is typed, send the line on Enter, Backspace edits, Ctrl-C stops."""
-        text = re.sub(r"\x1b\[200~|\x1b\[201~|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1bO.|\x1b", "", data.decode("utf-8", "replace"))   # paste markers, arrows, F-keys
-        for ch in text:
+        """Typed keys -> a line editor: echo what is typed, send the line on Enter, Backspace edits, Up/Down browse history, Ctrl-C stops."""
+        raw = data.decode("utf-8", "replace")
+        tokens = re.findall(r"\x1b\[200~|\x1b\[201~|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1bO.|\x1b|.", raw, re.S)
+        for tok in tokens:
+            if tok in ("\x1b[A", "\x1bOA"):                                     # Up: older command from history
+                if self.history:
+                    if self.hpos < 0:
+                        self.hsaved = self.line.decode("utf-8", "ignore")
+                    if self.hpos + 1 < len(self.history):
+                        self.hpos += 1
+                        self._replace_line(self.history[len(self.history) - 1 - self.hpos])
+                continue
+            if tok in ("\x1b[B", "\x1bOB"):                                     # Down: newer command / saved draft
+                if self.hpos >= 0:
+                    self.hpos -= 1
+                    self._replace_line(self.hsaved if self.hpos < 0 else self.history[len(self.history) - 1 - self.hpos])
+                continue
+            if tok.startswith("\x1b"):                                          # other ANSI / paste markers / F-keys
+                continue
+            ch = tok
             if ch == "\x03":
                 self._echo(b"^C\r\n")
                 self.kill()
                 return
             if ch in "\r\n":
                 line, self.line = bytes(self.line), bytearray()
+                cmd = line.decode("utf-8", "ignore").strip()
+                if cmd and (not self.history or self.history[-1] != cmd):
+                    self.history.append(cmd)
+                    if len(self.history) > 400:
+                        del self.history[:-400]
+                self.hpos, self.hsaved = -1, ""
                 self._echo(b"\r\n")
                 try:
                     self.p.stdin.write(line + b"\n")
@@ -159,17 +193,22 @@ class Term:
                 except (OSError, ValueError):
                     return
             elif ch in "\x7f\b":
+                self.hpos = -1
                 self._erase(1)
             elif ch == "\x15":                                                  # Ctrl-U: whole line
+                self.hpos = -1
                 self._erase(len(self.line.decode("utf-8", "ignore")))
             elif ch == "\x17":                                                  # Ctrl-W: last word
+                self.hpos = -1
                 cur = self.line.decode("utf-8", "ignore")
                 body = cur.rstrip()
                 self._erase(len(cur) - (len(body.rsplit(" ", 1)[0]) + 1 if " " in body else 0))
             elif ch == "\t":
+                self.hpos = -1
                 self.line += b" "
                 self._echo(b" ")
             elif ch >= " ":
+                self.hpos = -1
                 self.line += ch.encode("utf-8")
                 self._echo(ch.encode("utf-8"))
 
@@ -261,6 +300,24 @@ def _cwd_darwin(pid):
         return buf.raw[152:152 + 1024].split(b"\0", 1)[0].decode("utf-8", "replace")
     except (OSError, AttributeError, ValueError):
         return ""
+
+
+def pick_shell():
+    """An interactive Unix shell with line editing / arrow-key history. Prefers $SHELL when it is a real interactive shell (not /bin/sh, dash,
+    nologin or false), else bash/zsh/fish, falling back to /bin/sh only when nothing else exists."""
+    cand = (os.environ.get("SHELL") or "").strip()
+    base = os.path.basename(cand)
+    if cand and os.path.isfile(cand) and os.access(cand, os.X_OK) and base not in ("sh", "dash", "nologin", "false"):
+        return cand
+    order = ("zsh", "bash", "fish") if sys.platform == "darwin" else ("bash", "zsh", "fish")
+    for name in order:
+        p = shutil.which(name)
+        if p:
+            return p
+    for p in ("/bin/bash", "/usr/bin/bash", "/bin/zsh", "/usr/bin/zsh"):
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return cand if cand and os.path.isfile(cand) and os.access(cand, os.X_OK) else "/bin/sh"
 
 
 def cwd_of(tid):

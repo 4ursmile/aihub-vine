@@ -1,4 +1,4 @@
-// Small UI primitives: toast, popover, segmented control with a sliding indicator, switch, modal.
+// Small UI primitives: toast stack, popover, segmented control with a sliding indicator, switch, modal, collapse, skeleton.
 import { html, useState, useEffect, useRef, useLayoutEffect } from "./vendor/preact-htm.js";
 import { Ic } from "./icons.js";
 
@@ -17,20 +17,99 @@ export function useInterval(fn, ms) {
   }, [ms]);
 }
 
-let toastSet = null;
+// ---------- Toast stack: stacked notifications with tone icons, pause-on-hover and smooth exit
+let toastSet = null, toastPush = null, toastSeq = 0;
 export const setToaster = (f) => { toastSet = f; };
-export const toast = (t) => { if (toastSet) { toastSet(t); clearTimeout(toast.t); toast.t = setTimeout(() => toastSet(""), 3500); } };
-export const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message); } };
+const inferTone = (t) => {
+  const s = String(t || "");
+  if (/^(copied|saved|stored|done|created|published|installed|uploaded|renamed|reloaded|pulled|pasted|moved|made|applied|alerts saved|memory saved)/i.test(s) || /\b(done|installed|saved|copied|reloaded)\b$/i.test(s)) return "ok";
+  if (/^(could not|cannot|failed|error|no such|invalid|missing|unable)/i.test(s) || /\b(failed|error)\b/i.test(s)) return "bad";
+  return "info";
+};
+export const toast = (t, tone) => {
+  const text = String(t || "").trim();
+  if (!text) { if (toastSet) toastSet(""); return; }
+  if (toastPush) { toastPush({ id: ++toastSeq, text, tone: tone || inferTone(text) }); return; }
+  if (toastSet) { toastSet(text); clearTimeout(toast.t); toast.t = setTimeout(() => toastSet(""), 3500); }
+};
+export const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, "bad"); } };
+
+const TOAST_IC = { ok: "check", bad: "alert", warn: "alert", info: "info" };
+export function ToastHost() {
+  const [items, setItems] = useState([]);
+  const timers = useRef(new Map());
+  const drop = (id) => {
+    const t = timers.current.get(id); if (t) { clearTimeout(t); timers.current.delete(id); }
+    setItems((l) => l.map((x) => (x.id === id ? { ...x, out: true } : x)));
+    setTimeout(() => setItems((l) => l.filter((x) => x.id !== id)), 180);
+  };
+  const arm = (id, ms = 3600) => {
+    const old = timers.current.get(id); if (old) clearTimeout(old);
+    timers.current.set(id, setTimeout(() => drop(id), ms));
+  };
+  useEffect(() => {
+    toastPush = (item) => {
+      const ms = item.tone === "bad" ? 5000 : 3600;
+      setItems((l) => {
+        const dup = l.find((x) => !x.out && x.text === item.text && x.tone === item.tone);
+        if (dup) { arm(dup.id, ms); return l; }
+        if (l.length >= 4) {
+          for (const old of l.slice(0, l.length - 3)) {
+            const tm = timers.current.get(old.id);
+            if (tm) { clearTimeout(tm); timers.current.delete(old.id); }
+          }
+        }
+        arm(item.id, ms);
+        return [...l.slice(-3), item];
+      });
+    };
+    return () => { toastPush = null; timers.current.forEach((t) => clearTimeout(t)); timers.current.clear(); };
+  }, []);
+  return html`<div class="toast-stack" role="status" aria-live="polite" aria-atomic="false">
+    ${items.map((x) => html`<div key=${x.id} class=${"toast t-" + x.tone + (x.out ? " out" : "")}
+      onPointerEnter=${() => { const t = timers.current.get(x.id); if (t) { clearTimeout(t); timers.current.delete(x.id); } }}
+      onPointerLeave=${() => !x.out && arm(x.id, 1800)}>
+      <span class="toast-ic">${Ic(TOAST_IC[x.tone] || "info", 14)}</span>
+      <span class="toast-tx">${x.text}</span>
+      <button type="button" class="toast-x" aria-label="Dismiss notification" onClick=${() => drop(x.id)}>${Ic("x", 12)}</button>
+    </div>`)}</div>`;
+}
+
+// Smooth height collapse using CSS grid-template-rows (0fr <-> 1fr); marks collapsed body inert for keyboard safety.
+export function Collapse({ open, children, className = "" }) {
+  const ref = useRef();
+  useEffect(() => { if (ref.current) ref.current.inert = !open; }, [open]);
+  return html`<div class=${"col-wrap" + (open ? " open" : "") + (className ? " " + className : "")}><div class="col-in" ref=${ref}>${children}</div></div>`;
+}
+
+// Shimmer loading placeholder (respects reduced motion and [data-lite]).
+export const Skeleton = ({ lines = 3, wide }) => html`<div class=${"skel-g" + (wide ? " wide" : "")} aria-busy="true" aria-label="Loading">
+  ${Array.from({ length: lines }, (_, i) => html`<span class="skel" style=${`width:${i === lines - 1 && lines > 1 ? 62 : i === 0 ? 44 : 100}%`}></span>`)}</div>`;
 
 export function Seg({ items, value, onChange, small }) {
-  const ref = useRef(), [ind, setInd] = useState({ l: 0, w: 0 });
-  useLayoutEffect(() => { const b = ref.current && ref.current.querySelector('[data-on="1"]'); if (b) setInd({ l: b.offsetLeft, w: b.offsetWidth }); }, [value, items.length]);
-  return html`<div class=${"seg" + (small ? " sm" : "")} ref=${ref} role="tablist"><i class="ind" style=${`transform:translateX(${ind.l}px);width:${ind.w}px`}></i>
-    ${items.map((it) => html`<button role="tab" data-on=${it.id === value ? "1" : "0"} class=${it.id === value ? "on" : ""} onClick=${() => onChange(it.id)}>${it.icon && Ic(it.icon, 14)}<span>${it.label}</span></button>`)}</div>`;
+  const ref = useRef(), ready = useRef(false), [ind, setInd] = useState({ l: 0, w: 0, anim: false });
+  const sig = items.map((it) => it.id + ":" + it.label).join("|");
+  const measure = (anim) => {
+    const b = ref.current && ref.current.querySelector('[data-on="1"]');
+    if (!b) return;
+    const l = b.offsetLeft, w = b.offsetWidth;
+    setInd((p) => (p.l === l && p.w === w && p.anim === anim ? p : { l, w, anim }));
+  };
+  useLayoutEffect(() => {
+    measure(ready.current);
+    if (!ready.current) requestAnimationFrame(() => { ready.current = true; });
+  }, [value, sig]);
+  useEffect(() => {
+    const el = ref.current; if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => measure(false));
+    ro.observe(el); return () => ro.disconnect();
+  }, [value, sig]);
+  return html`<div class=${"seg" + (small ? " sm" : "")} ref=${ref} role="tablist"><i class=${"ind" + (ind.anim ? "" : " no-anim")} style=${`transform:translateX(${ind.l}px);width:${ind.w}px`}></i>
+    ${items.map((it) => html`<button role="tab" aria-selected=${it.id === value} data-on=${it.id === value ? "1" : "0"} class=${it.id === value ? "on" : ""} onClick=${() => onChange(it.id)}>${it.icon && Ic(it.icon, 14)}<span>${it.label}</span></button>`)}</div>`;
 }
 
 export function Pop({ open, setOpen, button, children, up = true, align = "left", width }) {
-  const ref = useRef();
+  const ref = useRef(), popRef = useRef();
   useEffect(() => {
     if (!open) return;
     const d = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
@@ -38,10 +117,19 @@ export function Pop({ open, setOpen, button, children, up = true, align = "left"
     document.addEventListener("pointerdown", d);
     return () => { document.removeEventListener("pointerdown", d); off(); };
   }, [open]);
-  return html`<div class="pw" ref=${ref}>${button}${open && html`<div class=${"pop " + (up ? "up " : "down ") + align} style=${width ? `width:${width}px` : ""}>${children}</div>`}</div>`;
+  useLayoutEffect(() => {
+    const p = popRef.current; if (!open || !p) return;
+    p.style.setProperty("--pop-dx", "0px");
+    const r = p.getBoundingClientRect(), pad = 10;
+    let dx = 0;
+    if (r.right > innerWidth - pad) dx = innerWidth - pad - r.right;
+    if (r.left + dx < pad) dx = pad - r.left;
+    if (dx) p.style.setProperty("--pop-dx", Math.round(dx) + "px");
+  }, [open, up, align, width]);
+  return html`<div class="pw" ref=${ref}>${button}${open && html`<div ref=${popRef} class=${"pop " + (up ? "up " : "down ") + align} style=${width ? `width:${width}px` : ""}>${children}</div>`}</div>`;
 }
 
-export const Switch = ({ on, onChange, label }) => html`<button class=${"sw" + (on ? " on" : "")} role="switch" aria-checked=${on} aria-label=${label} onClick=${() => onChange(!on)}><i></i></button>`;
+export const Switch = ({ on, onChange, label }) => html`<button type="button" class=${"sw" + (on ? " on" : "")} role="switch" aria-checked=${on} aria-label=${label} onClick=${() => onChange(!on)}><i></i></button>`;
 
 const FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]):not([type=hidden]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 export function Modal({ children, close, wide }) {
@@ -101,7 +189,7 @@ export function Num({ style, ...rest }) {
 const tidySeps = (items) => { const out = []; for (const it of items) { if (!it || (it === "-" && (!out.length || out[out.length - 1] === "-"))) continue; out.push(it); } while (out[out.length - 1] === "-") out.pop(); return out; };
 export function CtxMenu({ at, items, close }) {
   const r = useRef(), [pos, setPos] = useState({ left: at.x, top: at.y });
-  useEffect(() => { const el = r.current; if (!el) return; const b = el.getBoundingClientRect(); setPos({ left: Math.max(4, Math.min(at.x, innerWidth - b.width - 4)), top: Math.max(4, at.y + b.height > innerHeight - 4 ? at.y - b.height : at.y) }); const f = el.querySelector(".opt:not(:disabled)"); if (f) f.focus(); }, [at]);
+  useLayoutEffect(() => { const el = r.current; if (!el) return; const b = el.getBoundingClientRect(); setPos({ left: Math.max(6, Math.min(at.x, innerWidth - b.width - 6)), top: Math.max(6, at.y + b.height > innerHeight - 6 ? at.y - b.height : at.y) }); const f = el.querySelector(".opt:not(:disabled)"); if (f) f.focus({ preventScroll: true }); }, [at]);
   useEffect(() => {
     const off = (e) => { if (r.current && !r.current.contains(e.target)) close(); }, pop = escPush(close), gone = () => close();
     addEventListener("pointerdown", off, true); addEventListener("resize", gone); addEventListener("blur", gone); document.addEventListener("scroll", gone, true);

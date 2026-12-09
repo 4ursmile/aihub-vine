@@ -3,7 +3,10 @@
 
   sqlcli.py connections                      list saved connections (names, ids, read-only flag)
   sqlcli.py schema [CONN ...] [--table T]    tables + columns of the connections (default: all)
-  sqlcli.py query CONN "SELECT ..." [--limit N]    run a READ-ONLY statement (SQL may also come from stdin)"""
+  sqlcli.py query CONN "SELECT ..." [--limit N]    run a READ-ONLY statement (SQL may also come from stdin)
+  sqlcli.py dash save SPEC.json [--id ID]    save a dashboard (spec: title, description, html file, queries) and refresh it
+  sqlcli.py dash list                        dashboards in the sidebar
+  sqlcli.py dash refresh ID                  run its queries again"""
 import json
 import os
 import sys
@@ -44,7 +47,7 @@ def main(a):
         return
     cmd, rest = a[0], a[1:]
     opts = {}
-    for n in ("--table", "--limit"):
+    for n in ("--table", "--limit", "--id"):
         if n in rest:
             i = rest.index(n)
             opts[n] = rest[i + 1] if i + 1 < len(rest) else ""
@@ -61,8 +64,52 @@ def main(a):
         r = call("POST", "sql/ai/query", {"conn": rest[0], "sql": sql, "limit": int(opts.get("--limit") or 30)})
         print(r["text"])
         sys.exit(0 if r.get("ok") else 1)
+    elif cmd == "dash":
+        dash(rest, opts)
     else:
         sys.exit(__doc__)
+
+
+def dash(rest, opts):
+    act = rest[0] if rest else ""
+    if act == "list":
+        for d in call("GET", "dash").get("items", []):
+            print("%s  %s  (%s)" % (d["id"], d["title"], ", ".join("%s: %s rows" % kv for kv in (d.get("rows") or {}).items())))
+    elif act == "refresh" and len(rest) > 1:
+        d = call("POST", "dash/refresh", {"id": rest[1]})["dashboard"]
+        _said(d)
+    elif act == "save" and len(rest) > 1:
+        path = rest[1]
+        try:
+            with open(path, encoding="utf-8") as f:
+                spec = json.load(f)
+        except (OSError, ValueError) as e:
+            sys.exit("cannot read the spec %s: %s" % (path, e))
+        if not isinstance(spec, dict):
+            sys.exit("the spec is a JSON object: {title, description, html, queries: [{name, conn, sql}]}")
+        page = os.path.join(os.path.dirname(os.path.abspath(path)), str(spec.get("html") or "dashboard.html"))
+        try:
+            with open(page, encoding="utf-8") as f:
+                html = f.read()
+        except OSError as e:
+            sys.exit("cannot read the page %s: %s" % (page, e))
+        body = {"title": spec.get("title"), "description": spec.get("description") or "", "html": html, "queries": spec.get("queries"),
+                "chat": os.environ.get("AIHUB_UI_SESSION") or "", "id": opts.get("--id") or spec.get("id") or ""}
+        d = call("POST", "dash/save", body)["dashboard"]
+        _said(d)
+        print("It is in the sidebar under Dashboards. Update it with: dash save %s --id %s" % (path, d["id"]))
+    else:
+        sys.exit("usage: sqlcli.py dash save SPEC.json [--id ID] | dash list | dash refresh ID")
+
+
+def _said(d):
+    print("dashboard %s  \"%s\"  refreshed" % (d["id"], d["title"]))
+    for n, k in (d.get("rows") or {}).items():
+        print("  %s: %s rows" % (n, k))
+    for e in d.get("errors") or []:
+        print("  ERROR " + e)
+    if d.get("errors"):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
