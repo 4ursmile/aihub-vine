@@ -1249,7 +1249,7 @@ function Heatmap({ grid }) {
 function MultiPick({ label, items, picked, onApply }) {
   const ref = useRef(null), id = useRef("mp" + Math.random().toString(36).slice(2, 8)).current;
   const all = [...items, ...picked.filter((p) => !items.some((i) => i.id === p)).map((p) => ({ id: p, name: p }))];   // a value from the link stays pickable
-  const [open, setOpen] = useState(false); const [q, setQ] = useState(""); const [draft, setDraft] = useState(() => new Set(picked));
+  const [open, setOpen] = useState(false); const [q, setQ] = useState(""); const [draft, setDraft] = useState(() => new Set(picked)); const [right, setRight] = useState(false);
   useEffect(() => { setDraft(new Set(picked)); }, [picked.join(","), open]);
   useEffect(() => { if (!open) return; const k = (e) => { if (e.key === "Escape") setOpen(false); }; const m = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
     addEventListener("keydown", k); document.addEventListener("mousedown", m); return () => { removeEventListener("keydown", k); document.removeEventListener("mousedown", m); }; }, [open]);
@@ -1259,7 +1259,7 @@ function MultiPick({ label, items, picked, onApply }) {
   const names = all.filter((i) => picked.includes(i.id)).map((i) => i.name);
   const same = draft.size === picked.length && picked.every((x) => draft.has(x));
   const apply = () => { onApply(all.filter((i) => draft.has(i.id)).map((i) => i.id).join(",")); setOpen(false); };
-  return html`<div class="mp" ref=${ref}><button type="button" class=${"btn sec sm gp-open" + (picked.length ? " mp-on" : "")} aria-expanded=${open} aria-controls=${id} onClick=${() => setOpen(!open)}>${label}<b>${!picked.length ? "Any" : picked.length === 1 ? names[0] || picked[0] : picked.length + " selected"}</b><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style=${open ? "transform:rotate(180deg)" : ""}><path d="M2 4l4 4 4-4"/></svg></button>
+  return html`<div class=${"mp" + (right ? " mp-r" : "")} ref=${ref}><button type="button" class=${"btn sec sm gp-open" + (picked.length ? " mp-on" : "")} aria-expanded=${open} aria-controls=${id} onClick=${(e) => { setRight(e.currentTarget.getBoundingClientRect().left + 436 > innerWidth); setOpen(!open); }}>${label}<b>${!picked.length ? "Any" : picked.length === 1 ? names[0] || picked[0] : picked.length + " selected"}</b><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style=${open ? "transform:rotate(180deg)" : ""}><path d="M2 4l4 4 4-4"/></svg></button>
     ${open && html`<div class="gp-panel" id=${id} role="group" aria-label=${"Choose " + label.toLowerCase()}>
       <div class="gp-tools"><div class="gp-find"><${Search} value=${q} onInput=${setQ} ph=${"Filter " + all.length + " " + (all.length === 1 ? "value" : "values")} /></div>
         <button type="button" class="btn sec sm" onClick=${() => change((n) => rows.forEach((i) => n.add(i.id)))}>Select${fl ? " shown" : " all"}</button>
@@ -1558,7 +1558,10 @@ function GroupPicker({ groups, picked, onApply }) {
 
 // usage report: summary + analysis -> over time -> tools -> models -> people (full, with tools per person) -> groups -> sessions + hints -> daily
 function usageReportHtml(D, S, f, scopeText, filterText, brand) {
-  const t = D.totals || {}, days = D.daily || [], n = rN, S0 = S || { sessions: [], hints: [], totals: {} }, st = S0.totals || {};
+  const t = D.totals || {}, n = rN, S0 = S || { sessions: [], hints: [], totals: {} }, st = S0.totals || {};
+  const have = Object.fromEntries((D.daily || []).map((d) => [d.date, d])), days = [];     // the server sends only days with usage: fill the gaps with zeros
+  for (let x = new Date(D.filters.from + "T00:00:00Z"), end = new Date(D.filters.to + "T00:00:00Z"); x <= end && days.length < 400; x.setUTCDate(x.getUTCDate() + 1)) {
+    const k = x.toISOString().slice(0, 10); days.push(have[k] || { date: k, requests: 0, inp: 0, outp: 0, cache_write: 0, cache_read: 0, tokens: 0, cost: 0, cache_hit: 0 }); }
   const m$ = (v) => "$" + (+v || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: Math.abs(+v || 0) < 1 ? 4 : 2 });
   const hit = (r) => ((r.cache_hit || 0) * 100).toFixed(0) + "%", per = (r) => (r.requests ? m$(r.cost / r.requests) : "–");
   const who = (r) => (r.display_name && r.display_name !== r.username ? `${r.display_name} (${r.username})` : r.username);
