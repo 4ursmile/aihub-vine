@@ -112,6 +112,7 @@ def invalidate():
     with _cl:
         _epoch[0] += 1
         _cache.clear()
+        _runs_real.update(at=0.0, doc=None, stamp=None)
     m = sys.modules.get((__package__ or "aihubui") + ".works")
     reset = getattr(m, "catalogue_reset", None)
     if reset:
@@ -223,16 +224,77 @@ def _real_behind():
     threading.Thread(target=go, daemon=True, name="cli-list").start()
 
 
+# `aihub --json run list` = every runs/<id>.json + state/alive (cmd_list, status_of, alive in aihub/cli/runs.py) + the run's python
+# (installer logic, only changes with state.json). The Services page asks every 5 s, and each CLI process cost 0.4-1.5 s of CPU: so
+# between real runs (at most RUNS_REAL apart, or when state.json changed or a new bot shows up) the rows are read from their files.
+RUN_STALE = 10.0                                       # runs.STALE: a supervisor whose heartbeat is older is gone
+RUNS_REAL = 60.0
+_runs_real = {"at": 0.0, "doc": None, "stamp": None}
+
+
+def _runs_stamp():
+    p = os.path.join(HOME(), "state.json")
+    try:
+        st = os.stat(p)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def runs_local():
+    """The document `aihub --json run list` would print, from runs/*.json and the last real answer's python per bot; None = ask the CLI."""
+    with _cl:
+        base, at, stamp = _runs_real["doc"], _runs_real["at"], _runs_real["stamp"]
+    if not base or time.time() - at > RUNS_REAL or stamp != _runs_stamp():
+        return None
+    py = {r.get("bot"): r.get("python") for r in base.get("data") or [] if isinstance(r, dict)}
+    d = os.path.join(HOME(), "runs")
+    rows, now = [], time.time()
+    try:
+        names = sorted(os.listdir(d))
+    except FileNotFoundError:
+        names = []
+    except OSError:
+        return None
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(d, n), encoding="utf-8") as f:
+                r = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(r, dict) or r.get("id") != n[:-5]:
+            continue
+        if r.get("bot") not in py:
+            return None                                # a bot the last real answer did not know: its python comes from the CLI
+        try:
+            live = bool(r.get("sup_pid") and now - float(r.get("beat") or 0) < RUN_STALE)
+        except (TypeError, ValueError):
+            live = False
+        st = (r.get("status") or "starting") if live else (r.get("status") or "stopped")
+        if not live and st not in ("stopped", "exited", "failed"):
+            st = "dead"
+        rows.append(dict(r, state=st, alive=live, python=copy.deepcopy(py[r.get("bot")])))
+    doc = copy.deepcopy(base)
+    doc["data"] = rows
+    return doc
+
+
 def run(args, stdin=None, timeout=600, _local=True):
     """-> the JSON document of `aihub --json ARGS`. Raises CliError (message = the CLI's own error) when ok is false.
-    `list` is read from its files while the CLI works (see list_local); `run list` (2 s) is cached and single flight; commands that
-    change state drop the cache when they end."""
+    `list` is read from its files while the CLI works (see list_local), `run list` too between real runs (see runs_local); both are
+    cached and single flight; commands that change state drop the cache when they end."""
     key = tuple(args)
     ttl = TTL.get(key)
     if _local and key == ("list",) and stdin is None and _real["ok"] is not False:
         doc = list_local()
         if doc is not None:
             _real_behind()
+            return doc
+    if _local and key == ("run", "list") and stdin is None:
+        doc = runs_local()
+        if doc is not None:
             return doc
     if not ttl or stdin is not None:
         try:
@@ -252,6 +314,7 @@ def run(args, stdin=None, timeout=600, _local=True):
         if _fresh(hit, ttl, key):
             return copy.deepcopy(hit[1])
         stamp = _stamp(key)                            # taken BEFORE the run: a file written while it runs makes the next call ask again
+        t0, rstamp = time.time(), _runs_stamp()
         try:
             doc = _run(args, stdin, timeout)
         except CliError as e:
@@ -263,6 +326,8 @@ def run(args, stdin=None, timeout=600, _local=True):
         with _cl:
             if epoch == _epoch[0]:
                 _cache[key] = (time.time(), copy.deepcopy(doc), stamp)
+                if key == ("run", "list"):
+                    _runs_real.update(at=t0, doc=copy.deepcopy(doc), stamp=rstamp)
         return doc
 
 

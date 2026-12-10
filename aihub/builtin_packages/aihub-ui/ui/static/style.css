@@ -15,7 +15,7 @@ button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer}a{
 @keyframes popdown{from{opacity:0;transform:translateX(var(--pop-dx,0px)) translateY(-6px) scale(.97)}to{opacity:1;transform:translateX(var(--pop-dx,0px))}}
 @keyframes slidein{from{opacity:0;transform:translateX(18px)}to{opacity:1;transform:none}}
 @keyframes blink{50%{opacity:0}}@keyframes pulse{50%{opacity:.35}}@keyframes spin{to{transform:rotate(360deg)}}
-@keyframes skel{from{background-position:200% 0}to{background-position:-200% 0}}
+@keyframes skel{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
 @keyframes toast-in{from{opacity:0;transform:translateY(10px) scale(.96)}to{opacity:1;transform:none}}
 @keyframes toast-out{from{opacity:1;transform:none}to{opacity:0;transform:translateY(6px) scale(.96)}}
 @keyframes jump-in{from{opacity:0;transform:translate(-50%,8px) scale(.96)}to{opacity:1;transform:translateX(-50%)}}
@@ -1645,7 +1645,7 @@ button.dl.gap:hover{color:var(--ink);background:var(--hover)}
 /* Shimmer Skeleton & calm loading box */
 .load-box{display:flex;flex-direction:column;align-items:center;gap:14px;width:min(340px,80vw)}
 .skel-g{display:grid;gap:9px;width:100%}.skel-g.wide{max-width:420px}
-.skel{display:block;height:11px;border-radius:var(--r-pill);background:linear-gradient(90deg,var(--soft2) 20%,color-mix(in srgb,var(--surface) 75%,var(--soft2)) 50%,var(--soft2) 80%) 0 0/220% 100%;animation:skel 1.45s ease-in-out infinite}
+.skel{display:block;position:relative;overflow:hidden;height:11px;border-radius:var(--r-pill);background:var(--soft2)}.skel::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent 20%,color-mix(in srgb,var(--surface) 75%,var(--soft2)) 50%,transparent 80%);transform:translateX(-100%);animation:skel 1.45s ease-in-out infinite;will-change:transform}
 
 /* Segmented control: no first-frame fly-in, tactile recessed track */
 .seg{box-shadow:inset 0 0 0 .5px color-mix(in srgb,var(--line2) 70%,transparent)}
@@ -1843,9 +1843,9 @@ details[open]>summary .tchev{transform:rotate(90deg);color:var(--ink2)}
 
 /* Lightweight mode & Reduced motion: strip all added effects cleanly */
 [data-lite] .herologo::before,[data-lite] .composer::before{display:none}
-[data-lite] .skel{animation:none;background:var(--soft2)}
+[data-lite] .skel::after{display:none}
 [data-lite] .chat-top,[data-lite] .modal,[data-lite] .spot,[data-lite] .bk-zoom{backdrop-filter:none;-webkit-backdrop-filter:none}
-@media(prefers-reduced-motion:reduce){.skel{animation:none;background:var(--soft2)}.col-wrap{transition:none}.toast-stack .toast,.toast-stack .toast.out,.jump{animation:none}}
+@media(prefers-reduced-motion:reduce){.skel::after{display:none}.col-wrap{transition:none}.toast-stack .toast,.toast-stack .toast.out,.jump{animation:none}}
 
 /* dashboards (dash.js): a chat's dashboard in a sandboxed frame, with refresh / publish / schedule */
 .dashpg{display:flex;flex-direction:column;height:100%;min-height:0;padding:14px 18px 16px;gap:10px;box-sizing:border-box}

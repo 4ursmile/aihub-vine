@@ -109,3 +109,73 @@ class ListLocal(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RunsLocal(unittest.TestCase):
+    """`aihub --json run list` between real runs comes from runs/*.json (the Services page polls it every 5 s)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="aihub-runs-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = os.path.join(self.tmp, ".aihub")
+        os.makedirs(os.path.join(self.home, "runs"))
+        p = mock.patch.dict(os.environ, {"HOME": self.tmp, "AIHUB_HOME": self.home})
+        p.start()
+        self.addCleanup(p.stop)
+        os.environ.pop("AIHUB_URL", None)
+        for name, real in (("run", REAL_RUN), ("_run", REAL_RUN_CLI)):
+            self.addCleanup(setattr, A, name, getattr(A, name))
+            setattr(A, name, real)
+        A.invalidate()
+        self.addCleanup(A.invalidate)
+        now = time.time()
+        for r in ({"id": "up", "bot": "zeta-bot", "status": "running", "sup_pid": 1, "beat": now, "pid": 2},
+                  {"id": "gone", "bot": "zeta-bot", "status": "running", "sup_pid": 1, "beat": now - 1000},
+                  {"id": "bad", "bot": "zeta-bot", "status": "failed", "last_exit": 3}):
+            self.write_run(r)
+        with open(os.path.join(self.home, "runs", "wrong.json"), "w") as f:
+            json.dump({"id": "other"}, f)                          # id must match the file name (the CLI skips it too)
+
+    def write_run(self, r):
+        with open(os.path.join(self.home, "runs", r["id"] + ".json"), "w") as f:
+            json.dump(r, f)
+
+    def cli(self):
+        env = dict(os.environ, PYTHONPATH=ROOT, AIHUB_NO_UPDATE="1", AIHUB_JSON="1")
+        return json.loads(subprocess.run([sys.executable, "-m", "aihub.cli", "--json", "run", "list"], capture_output=True, text=True,
+                                         env=env, cwd=self.tmp, timeout=120).stdout)
+
+    def test_rows_match_the_cli(self):
+        real = self.cli()
+        A._runs_real.update(at=time.time(), doc=real, stamp=A._runs_stamp())
+        self.assertEqual(A.runs_local()["data"], real["data"])
+        self.assertEqual([r["state"] for r in real["data"]], ["failed", "dead", "running"])
+
+    def test_polls_reuse_one_cli_run_until_something_changes(self):
+        calls = []
+        doc = {"ok": True, "data": [{"id": "up", "bot": "zeta-bot", "python": {"how": "aihub"}}]}
+        A._run = lambda args, stdin=None, timeout=600: calls.append(args) or json.loads(json.dumps(doc))
+        for _ in range(4):
+            got = A.run(["run", "list"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual({r["id"]: r["state"] for r in got["data"]}, {"bad": "failed", "gone": "dead", "up": "running"})
+        self.assertEqual(got["data"][0]["python"], {"how": "aihub"})
+        self.write_run({"id": "new", "bot": "other-bot", "status": "running"})   # a bot the last answer did not know
+        A._cache.clear()                                             # the 2 s answer cache has run out (a poll is 5 s apart)
+        A.run(["run", "list"])
+        self.assertEqual(len(calls), 2)
+        os.remove(os.path.join(self.home, "runs", "new.json"))
+        A.run(["run", "list"])
+        self.assertEqual(len(calls), 2)
+        with open(os.path.join(self.home, "state.json"), "w") as f:  # install / uninstall: python may differ
+            f.write("{}")
+        A._cache.clear()
+        A.run(["run", "list"])
+        self.assertEqual(len(calls), 3)
+        A.invalidate()                                               # start / stop from the page
+        A.run(["run", "list"])
+        self.assertEqual(len(calls), 4)
+        A._runs_real["at"] -= A.RUNS_REAL + 1
+        A._cache.clear()
+        A.run(["run", "list"])
+        self.assertEqual(len(calls), 5)
