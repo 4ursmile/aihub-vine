@@ -1610,7 +1610,9 @@ def docs_raw(slug: str):
 _DASH_KINDS = ("install", "update", "uninstall", "use", "error", "publish")
 
 
-def _dash_args(days, kind, identity, date_from, date_to):
+def _dash_args(days, kind, identity, date_from, date_to, group=None):
+    if group and any(not x.strip().isdigit() for x in group.split(",") if x.strip()):
+        raise HTTPException(400, "group must be a comma list of group ids")
     if days not in (7, 14, 30, 90, 180, 365):
         raise HTTPException(400, "days must be one of 7, 14, 30, 90, 180, 365")
     if kind and any(k not in _DASH_KINDS for k in kind.split(",")):
@@ -1619,20 +1621,29 @@ def _dash_args(days, kind, identity, date_from, date_to):
         raise HTTPException(400, "identity must be anonymous or signed-in")
 
 
+def _dash_packages(request, package, u):
+    """One package or a comma list -> the canonical names, comma joined; 404 for any the viewer may not see."""
+    if not package:
+        return package
+    names = [x.strip() for x in package.split(",") if x.strip()][:200]
+    return ",".join(_pkg_or_404(request, n, u)["name"] for n in names) or None
+
+
 @r.get("/dashboard")
 def dashboard(request: Request, days: int = 30, package: str = None, type: str = None, user: str = None, source: str = None,
-              kind: str = None, identity: str = None, host: str = None, os: str = None, q: str = None, date_from: str = Query(None, alias="from"),
-              date_to: str = Query(None, alias="to"), u=Depends(require_perm("view_dashboard"))):
-    _dash_args(days, kind, identity, date_from, date_to)
+              kind: str = None, identity: str = None, host: str = None, os: str = None, q: str = None, group: str = None,
+              date_from: str = Query(None, alias="from"), date_to: str = Query(None, alias="to"), u=Depends(require_perm("view_dashboard"))):
+    """Usage events in a window. package / type / user / source / host / os / group (group ids) take one value or a comma list."""
+    _dash_args(days, kind, identity, date_from, date_to, group)
     v = viewer(request, u)
-    if package:
-        package = _pkg_or_404(request, package, u)["name"]      # also enforces that the viewer may see it
-    key = "dash:%s:%s" % (_cache_scope(v), "|".join(str(x) for x in (days, package, type, user, source, kind, identity, host, os, q, date_from, date_to)))
+    package = _dash_packages(request, package, u)                # also enforces that the viewer may see each one
+    key = "dash:%s:%s" % (_cache_scope(v), "|".join(str(x) for x in (days, package, type, user, source, kind, identity, host, os, q, group, date_from, date_to)))
 
     def build():
         request.app.state.events.flush()                          # only on a miss: a cached answer needs no write
         return R(request).dashboard(days, package, viewer=v, type=type, user=user, source=source, kind=kind,
-                                    identity=identity, host=host, os=os, q=(q or "").strip()[:80] or None, date_from=date_from, date_to=date_to)
+                                    identity=identity, host=host, os=os, q=(q or "").strip()[:80] or None, date_from=date_from, date_to=date_to,
+                                    group=group or None)
     try:
         return C(request).get_or_set(key, 15, build)
     except ValueError as e:
@@ -1642,16 +1653,16 @@ def dashboard(request: Request, days: int = 30, package: str = None, type: str =
 @r.get("/dashboard/events")
 def dashboard_events(request: Request, days: int = 30, page: int = 1, per_page: int = 25, package: str = None, type: str = None,
                      user: str = None, source: str = None, kind: str = None, identity: str = None, host: str = None, os: str = None, q: str = None,
-                     date_from: str = Query(None, alias="from"), date_to: str = Query(None, alias="to"),
+                     group: str = None, date_from: str = Query(None, alias="from"), date_to: str = Query(None, alias="to"),
                      u=Depends(require_perm("view_dashboard"))):
-    _dash_args(days, kind, identity, date_from, date_to)
+    _dash_args(days, kind, identity, date_from, date_to, group)
     v = viewer(request, u)
-    if package:
-        package = _pkg_or_404(request, package, u)["name"]
+    package = _dash_packages(request, package, u)
     request.app.state.events.flush()
     try:
         return R(request).dashboard_events(v, days, date_from, date_to, page, per_page, type=type, package=package, user=user,
-                                           source=source, kind=kind, identity=identity, host=host, os=os, q=(q or "").strip()[:80] or None)
+                                           source=source, kind=kind, identity=identity, host=host, os=os, q=(q or "").strip()[:80] or None,
+                                           group=group or None)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -2376,7 +2387,7 @@ def usage_sessions(request: Request, scope: str = "me", group: str = "", days: i
     if scope == "groups" and not ids:
         return {"sessions": [], "hints": [], "totals": {}}
     n, lo, hi = _usage_window(request, days, date_from, date_to)
-    limit = max(1, min(int(limit), 500))
+    limit = max(1, min(int(limit), 5000))                    # the PDF report asks for every session; the page shows 100
     _usage_fresh(request, u, ids)
     key = "usage:s:%s:%s" % (u["id"], "|".join(str(x) for x in (scope, ids, lo, hi, tool, model, user, limit)))
     return C(request).get_or_set(key, 15, lambda: R(request).usage_sessions(lo, hi, uid=u["id"], group_ids=ids, tool=tool or None, model=model or None,

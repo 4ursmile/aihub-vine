@@ -35,7 +35,7 @@ if __name__ == "__main__" and os.environ.get("UI_MODE", "").strip().lower() == "
     from aihubui import suite                                                            # so it stays a small process (aihubui/suite.py)
     sys.exit(suite.main())
 
-from aihubui import aihub as A, auth, chat, chatshare, codecomplete, dashboards, drawioview, freechat, gitinspect, harness, harnesstools, hubusage, jupyter, jupyterai, magic, mcpclient, nodeenv, officeview, s3studio, searchidx, selfupdate, sources, spacebundle, sqlstudio, store, term, usagereport, workpkg, works as W    # noqa: E402
+from aihubui import aihub as A, auth, chat, chatshare, codecomplete, dashboards, drawioview, miniapps, freechat, gitinspect, harness, harnesstools, hubusage, jupyter, jupyterai, magic, mcpclient, nodeenv, officeview, s3studio, searchidx, selfupdate, sources, spacebundle, sqlstudio, store, term, usagereport, workpkg, works as W    # noqa: E402
 from aihubui.secretbox import Box, write_private                  # noqa: E402
 from aihubui.webconst import CSP, GZIP_EXT, PUB_DIR, PUB_PREFIX, STATIC, STATIC_TYPES, asset_ok, cache_control, index_page   # noqa: E402  (shared with the AI Suite front door)
 
@@ -48,6 +48,10 @@ ADDR = {"host": "127.0.0.1", "port": 0}
 PREVIEW_CSP = ("sandbox allow-scripts allow-forms allow-modals allow-popups; default-src 'self' 'unsafe-inline' data: blob:; "
                "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
                "img-src 'self' data: blob: https://cdn.jsdelivr.net; font-src 'self' data: https://cdn.jsdelivr.net; connect-src https:; frame-ancestors 'self'")
+
+APP_CSP = ("sandbox allow-scripts allow-forms allow-modals allow-downloads allow-popups; default-src 'self' 'unsafe-inline' data: blob:; "     # mini apps: offline, own files only
+           "script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; "
+           "media-src 'self' data: blob:; connect-src 'self' data: blob:; frame-ancestors 'self'")
 
 
 PAGE = (b"<!doctype html><meta charset=utf-8><title>AI Suite</title><body style='font:16px/1.6 system-ui;max-width:640px;margin:12vh auto;padding:0 1.5rem;color:#141413;background:#faf9f5'>"
@@ -186,6 +190,9 @@ class H(BaseHTTPRequestHandler):
             if u.path.startswith("/d/") and method == "GET":
                 self._corp = "cross-origin"
                 return self._dashfile(u.path)
+            if u.path.startswith("/m/") and method == "GET":
+                self._corp = "cross-origin"
+                return self._appfile(u.path)
             if u.path.startswith("/nbframe/") and method == "GET":        # a notebook's rich HTML output: sandboxed, no cookie, the random id is the key
                 page = jupyter.FRAMES.get(u.path[9:])
                 return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8", {"Content-Security-Policy": PREVIEW_CSP}) if page else self._send(404, b"gone", "text/plain")
@@ -308,6 +315,21 @@ class H(BaseHTTPRequestHandler):
             return self._send(404, b"not found", "text/plain")
         ctype = STATIC_TYPES.get(os.path.splitext(p)[1].lower()) or mimetypes.guess_type(p)[0] or "application/octet-stream"
         return self._send_file(p, ctype, {"Content-Security-Policy": PREVIEW_CSP, "Content-Disposition": "inline"})
+
+    def _appfile(self, path):
+        """A mini app's bundle under /m/<id>/<signature>/...: sandboxed (no cookie, no /api), offline; aihub-app.js is always the bridge."""
+        parts = path.split("/", 4)                        # '', 'm', id, sig, rest
+        if len(parts) < 5 or not miniapps.ID.match(parts[2]) or not hmac.compare_digest(parts[3], sig("m:" + parts[2])):
+            return self._send(403, b"forbidden", "text/plain")
+        rel = unquote(parts[4]) or "index.html"
+        if rel == miniapps.SDK:
+            p = os.path.join(STATIC, "miniapp-sdk.js")
+        else:
+            p = store.safe_join(miniapps.bundle_dir(parts[2]), rel) if asset_ok(rel, public=True) or rel.endswith((".csv", ".md")) else None
+        if not p or not os.path.isfile(p):
+            return self._send(404, b"not found", "text/plain")
+        ctype = STATIC_TYPES.get(os.path.splitext(p)[1].lower()) or mimetypes.guess_type(p)[0] or "application/octet-stream"
+        return self._send_file(p, ctype, {"Content-Security-Policy": APP_CSP, "Content-Disposition": "inline", "Cache-Control": "no-cache"})
 
     def _send_file(self, p, ctype, extra):
         """A file streamed from disk (never read whole into memory): Content-Length from stat, one `Range: bytes=a-b` (206) for media, HEAD sends no body."""
@@ -2335,6 +2357,321 @@ def dash_delete(h, q, b):
     return {"ok": True}
 
 
+# ---------- mini apps (aihubui/miniapps.py): small web apps in a sandboxed frame; window.aihub talks to apps_call through the host page
+
+def _app_out(m):
+    return dict(m, url="m/%s/%s/index.html?v=%d" % (m["id"], sig("m:" + m["id"]), int(m.get("updated") or 0)), dir=m["src_dir"] if m.get("src_dir") and os.path.isdir(m["src_dir"]) else miniapps.bundle_dir(m["id"]))
+
+
+def _app(b, key="id"):
+    m = miniapps.get(need(b, key))
+    if not m:
+        raise Err("no such mini app", 404)
+    return m
+
+
+def apps_list(h, q, b):
+    return {"items": [_app_out(m) for m in miniapps.items()]}
+
+
+def apps_get(h, q, b):
+    m = _app(q)
+    works = [{"key": x["key"], "id": x["id"], "title": x["title"]} for x in miniapps.works_list(m["id"])]
+    return {"app": _app_out(m), "works": works}
+
+
+def apps_guide(h, q, b):
+    p = miniapps.guide_path()
+    try:
+        with open(p, encoding="utf-8") as f:
+            return {"text": f.read(), "path": p, "cli": miniapps.app_cli()}
+    except OSError:
+        return {"text": miniapps.GUIDE, "path": "", "cli": miniapps.app_cli()}
+
+
+def apps_save(h, q, b):
+    """Save the app in folder `path` (a chat runs appcli.py save): {path, id?, chat?}."""
+    src = os.path.abspath(os.path.expanduser(need(b, "path")))
+    if not os.path.isdir(src):
+        raise Err("no such folder: " + src)
+    try:
+        m = miniapps.save(src, str(b.get("id") or ""), str(b.get("chat") or ""))
+    except ValueError as e:
+        raise Err(str(e))
+    return {"app": _app_out(m)}
+
+
+def apps_starter(h, q, b):
+    """A working starter app (upload + mapping + a work). With `dest`: files written there for a chat to edit. Without: saved as an app."""
+    title = " ".join(str(b.get("title") or "My mini app").split())[:80] or "My mini app"
+    dest = str(b.get("dest") or "").strip()
+    tmp = None
+    if dest:
+        dest = os.path.abspath(os.path.expanduser(dest))
+    else:
+        tmp = tempfile.mkdtemp(prefix="aihub-app-")
+        dest = os.path.join(tmp, "app")
+    try:
+        try:
+            miniapps.new_starter(dest, title, b.get("targets") if isinstance(b.get("targets"), list) else None)
+        except ValueError as e:
+            raise Err(str(e))
+        w = store.save_work(miniapps.starter_work(title))
+        ENGINE.sync()
+        mf = os.path.join(dest, miniapps.MANIFEST)
+        with open(mf, encoding="utf-8") as f:
+            man = json.load(f)
+        man["works"] = {"import": w["id"]}
+        with open(mf, "w", encoding="utf-8") as f:
+            json.dump(man, f, indent=1)
+        out = {"work": {"id": w["id"], "title": w["title"]}, "dest": "" if tmp else dest}
+        if tmp:
+            m = miniapps.save(dest)
+            out["app"] = _app_out(m)
+        return out
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def apps_update(h, q, b):
+    """Local settings of an app: {id, pinned?}."""
+    m = _app(b)
+    kw = {}
+    if "pinned" in b:
+        kw["pinned"] = bool(b.get("pinned"))
+    if b.get("opened"):
+        kw["used"] = time.time()
+    return {"app": _app_out(miniapps.set_fields(m["id"], **kw) if kw else m)}
+
+
+def apps_delete(h, q, b):
+    m = _app(b)
+    gone = miniapps.delete(m["id"], drop_works=b.get("keep_works") is not True)
+    for wid in gone:
+        W.drop_work(wid)
+        BOX.remove_prefix("node:%s:" % wid)
+    if gone:
+        ENGINE.sync()
+    return {"ok": True, "works_removed": len(gone)}
+
+
+def apps_zip(h, q, b):
+    m = _app(q)
+    tmp = miniapps.bundle_zip(m["id"])
+    name = (re.sub(r"[^a-z0-9]+", "-", m["title"].lower()).strip("-") or "app") + ".zip"
+    try:
+        h._send_file(tmp, "application/zip", {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(name), "Content-Security-Policy": "sandbox"})
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return None
+
+
+def apps_publish(h, q, b):
+    """Share the app on the hub: a Space of kind html tagged miniapp (the bundle + its works). {id, name?, visibility?, tags?}.
+    The same name later = a new revision; people who installed it see Update."""
+    m = _app(b)
+    sp = m.get("published") or {}
+    name = str(b.get("name") or sp.get("name") or "").strip().lower() or (re.sub(r"[^a-z0-9]+", "-", m["title"].lower()).strip("-")[:50] or "app")
+    if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$", name):
+        raise Err("name: lower-case letters, digits and . _ - (max 64)")
+    vis = b.get("visibility") if b.get("visibility") in ("private", "public") else sp.get("visibility") or "private"
+    tags = [miniapps.TAG] + [t for t in space_tags(b.get("tags") if b.get("tags") is not None else m.get("tags") or []) if t != miniapps.TAG][:7]
+    tmp = tempfile.mkdtemp(prefix="aihub-app-")
+    try:
+        folder = miniapps.stage(m["id"], tmp)
+        args = ["space", "publish", folder, name, "--kind", "html", "--title", m["title"], "--tags", ",".join(tags),
+                "--public" if vis == "public" else "--private"]
+        if m.get("description"):
+            args += ["--description", m["description"]]
+        try:
+            doc = A.run(args, timeout=900)
+        except A.CliError as e:
+            raise Err(str(e), 502)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    d = doc.get("data") or {}
+    s = d.get("space") or {}
+    pub = {"name": name, "ref": s.get("ref") or "", "url": d.get("url") or "", "rev": s.get("rev") or 0, "visibility": vis, "at": time.time()}
+    m = miniapps.set_fields(m["id"], published=pub)
+    _HUB_APPS.clear()
+    return {"app": _app_out(m), "space": pub}
+
+
+def apps_hub(h, q, b):
+    """Mini apps on the hub (spaces tagged miniapp): {q?, mine?, shared?} -> items with `installed` (local id) and `update` (newer revision)."""
+    args = ["space", "search", str(q["q"])[:200]] if q.get("q") else ["space", "list"]
+    args += ["--limit", "100"]
+    if q.get("scope") == "mine":
+        args.append("--mine")
+    elif q.get("scope") == "shared":
+        args.append("--shared")
+    key = tuple(args)
+    hit = _HUB_APPS.get(key)
+    if hit and time.time() - hit[0] < HUB_APPS_TTL and not q.get("fresh"):
+        doc = hit[1]
+    else:
+        doc = _hub_apps_fetch(args)
+        _HUB_APPS[key] = (time.time(), doc)
+        if len(_HUB_APPS) > 64:
+            _HUB_APPS.pop(next(iter(_HUB_APPS)))
+    return _hub_apps_mark(doc)
+
+
+HUB_APPS_TTL = 30                                                       # one hub listing = one CLI process (~1.5 s): kept briefly, dropped on publish / install
+_HUB_APPS = {}
+
+
+def _hub_apps_fetch(args):
+    try:
+        return A.run(args + ["--tag", miniapps.TAG], timeout=60)
+    except A.CliError as e:
+        if "--tag" not in str(e) and "--shared" not in str(e):
+            raise Err(str(e), 502)
+        try:                                                             # an older aihub CLI: no --tag / --shared; the tag is checked below
+            return A.run([x for x in args if x != "--shared"], timeout=60)
+        except A.CliError as e2:
+            raise Err(str(e2), 502)
+
+
+def _hub_apps_mark(doc):
+    mine = {(x.get("source") or {}).get("ref"): x for x in miniapps.items() if x.get("source")}
+    pubd = {(x.get("published") or {}).get("ref"): x for x in miniapps.items() if x.get("published")}
+    out = []
+    for s in (doc.get("data") or {}).get("items") or []:
+        if miniapps.TAG not in (s.get("tags") or []):
+            continue                                                     # an older hub ignores --tag: filter here
+        have = mine.get(s.get("ref")) or pubd.get(s.get("ref"))
+        out.append(dict(s, installed=have["id"] if have else "", own=bool(pubd.get(s.get("ref"))),
+                        update=bool(have and mine.get(s.get("ref")) and int(s.get("rev") or 0) > int((have.get("source") or {}).get("rev") or 0))))
+    return {"items": out}
+
+
+def apps_install(h, q, b):
+    """Install (or update) a mini app from the hub: {ref} (author@name or a hub link)."""
+    ref = need(b, "ref").strip()
+    if ref.startswith("http"):
+        ref = unquote(ref.split("#/s/")[-1].split("?")[0])
+    if not re.match(r"^[^@\s/]+@[a-z0-9][a-z0-9._-]{0,63}$", ref, re.I):
+        raise Err("a mini app is addressed author@name")
+    try:
+        info = A.run(["space", "info", ref], timeout=60).get("data") or {}
+    except A.CliError as e:
+        raise Err(str(e), 502)
+    if miniapps.TAG not in (info.get("tags") or []):
+        raise Err("%s is a Space, not a mini app" % ref)
+    tmp = tempfile.mkdtemp(prefix="aihub-app-")
+    try:
+        dest = os.path.join(tmp, "app")
+        try:
+            A.run(["space", "pull", ref, dest, "--force"], timeout=600)
+        except A.CliError as e:
+            raise Err(str(e), 502)
+        try:
+            m = miniapps.install_from(dest, ref, info.get("rev") or 0, ref.split("@")[0])
+        except ValueError as e:
+            raise Err(str(e))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    ENGINE.sync()
+    _HUB_APPS.clear()
+    risks = []
+    for wid in (m.get("works") or {}).values():
+        w = store.get_work(wid)
+        if w:
+            risks += [r for r in workpkg.risks(w) if r not in risks]
+    return {"app": _app_out(m), "risks": risks}
+
+
+def _app_call(m, op, a):
+    aid, perms = m["id"], set(m.get("permissions") or [])
+
+    def need_perm(p):
+        if p not in perms:
+            raise ValueError("this app did not ask for the %r permission (miniapp.json \"permissions\")" % p)
+    if op == "storage.get":
+        return miniapps.storage_all(aid).get(str(a.get("key") or ""))
+    if op == "storage.all":
+        return miniapps.storage_all(aid)
+    if op == "storage.set":
+        return miniapps.storage_set(aid, a.get("key"), a.get("value"))
+    if op == "storage.remove":
+        return miniapps.storage_set(aid, a.get("key"), remove=True)
+    if op.startswith("files."):
+        need_perm("files")
+        if op == "files.list":
+            return miniapps.files_list(aid)
+        if op == "files.save":
+            return miniapps.file_save(aid, a.get("name"), miniapps.b64(a.get("data")))
+        if op == "files.remove":
+            return miniapps.file_remove(aid, a.get("name"))
+        if op == "files.text":
+            return miniapps.file_read(aid, a.get("name"), as_text=True)
+        if op == "files.bytes":
+            return miniapps.file_read(aid, a.get("name"))
+        if op == "files.table":
+            return miniapps.file_table(aid, a.get("name"), a.get("sheet") or "", a.get("limit") or 1000)
+    if op.startswith("works."):
+        need_perm("works")
+        if op == "works.list":
+            return miniapps.works_list(aid)
+        w = miniapps.work_of(aid, a.get("key"))
+        if op == "works.run":
+            vals = dict(a.get("inputs") or {}) if isinstance(a.get("inputs"), dict) else {}
+            for inp, fname in (a.get("files") or {}).items() if isinstance(a.get("files"), dict) else ():
+                need_perm("files")
+                vals[str(inp)] = miniapps.file_path(aid, fname)
+            node, ev = W.manual_event(w, None, str(a.get("text") or ""), vals)
+            return {"run": ENGINE.fire(w, node, ev, "manual")}
+        rid = str(a.get("run") or "")
+        run = W.get_run(w["id"], rid)
+        if not run:
+            raise ValueError("no such run")
+        if op == "works.status":
+            try:
+                files = [{"path": f["path"], "size": f.get("size")} for f in W.run_files(w["id"], rid, limit=100, run=run)]
+            except OSError:
+                files = []
+            return miniapps.run_view(run, files)
+        if op == "works.stop":
+            return {"stopped": bool(W.stop_run(rid))}
+    if op.startswith("data."):
+        need_perm("data")
+        if op == "data.connections":
+            return [{"name": c.get("name"), "driver": c.get("driver"), "readonly": bool(c.get("readonly"))} for c in sqlstudio.connections()]
+        if op == "data.query":
+            r = dashboards.run_query(BOX, {"conn": str(a.get("conn") or ""), "sql": str(a.get("sql") or "")[:20000],
+                                           "limit": max(1, min(int(a.get("limit") or 1000), 5000))})
+            if r["error"]:
+                raise ValueError(r["error"])
+            return r
+    if op == "ai.ask":
+        need_perm("ai")
+        prompt = str(a.get("prompt") or "")[:60000]
+        if not prompt.strip():
+            raise ValueError("empty prompt")
+        system = str(a.get("system") or "")[:8000] or "You answer for a small app inside AI Suite. Be brief and exact."
+        try:
+            text, model, _eng = magic.ask_model(system, prompt, "", BOX.get_all() if BOX else None)
+        except RuntimeError as e:
+            raise ValueError("AI: %s" % e)
+        return {"text": text, "model": model}
+    raise ValueError("unknown call %s" % op)
+
+
+def apps_call(h, q, b):
+    """One window.aihub call of an app, sent by the host page (the frame itself cannot reach /api): {id, op, args}."""
+    m = _app(b)
+    a = b.get("args") if isinstance(b.get("args"), dict) else {}
+    try:
+        return {"result": _app_call(m, str(b.get("op") or ""), a)}
+    except ValueError as e:
+        raise Err(str(e))
+
+
 def prefs_get(h, q, b):
     return {"prefs": store.prefs()}
 
@@ -4000,7 +4337,10 @@ ROUTES = {
     ("GET", "sessions"): sessions, ("POST", "sessions"): session_new, ("GET", "sessions/get"): session_get,
     ("POST", "sessions/update"): session_update, ("POST", "sessions/delete"): session_delete, ("POST", "sessions/delmsg"): session_delmsg, ("POST", "folders"): folders,
     ("GET", "files"): files, ("GET", "files/content"): file_get, ("PUT", "files/content"): file_put, ("POST", "files/vscode"): open_vscode, ("POST", "files/reveal"): reveal_file, ("POST", "files/new"): file_new, ("POST", "files/rename"): file_rename, ("POST", "files/copy"): file_copy, ("POST", "files/delete"): file_delete, ("POST", "files/upload"): file_upload, ("GET", "files/zip"): file_zip, ("GET", "files/diff"): file_diff, ("GET", "files/changes"): file_changes, ("GET", "git/info"): git_info, ("GET", "git/log"): git_log, ("GET", "git/commit"): git_commit, ("GET", "git/file"): git_file, ("GET", "sessions/search"): sessions_search, ("GET", "chat/recall"): chat_recall, ("GET", "memory"): memory_list, ("POST", "memory/delete"): memory_delete, ("GET", "mcp/free"): mcp_free, ("POST", "mcp/settings"): mcp_settings, ("GET", "update"): update_status, ("POST", "update/check"): update_check, ("POST", "update/apply"): update_act, ("POST", "mcp/test"): mcp_test, ("GET", "free/models"): free_models, ("POST", "chat"): chat_send, ("POST", "chat/stop"): chat_stop, ("POST", "chat/warm"): chat_warm, ("POST", "chat/hint"): chat_hint, ("POST", "chat/agent_stop"): chat_agent_stop, ("POST", "chat/btw"): chat_btw, ("POST", "chat/permit"): chat_permit, ("GET", "harness/memory"): harness_memory, ("PUT", "harness/memory"): harness_memory_put, ("POST", "chat/card"): chat_card, ("POST", "chat/attach"): chat_attach, ("POST", "sessions/branch"): session_branch, ("GET", "sessions/export"): chat_export, ("POST", "sessions/share"): chat_share, ("GET", "sessions/shared"): chats_shared, ("POST", "sessions/import"): chat_import, ("POST", "sessions/rewind"): session_rewind,
-    ("GET", "themes"): themes_list, ("POST", "themes/save"): theme_save, ("POST", "themes/delete"): theme_delete, ("GET", "usage"): usage_get, ("GET", "usage/sessions"): usage_sessions, ("GET", "usage/session"): usage_session, ("POST", "spaces/publish"): space_publish, ("GET", "dash"): dash_list, ("GET", "dash/get"): dash_get, ("POST", "dash/save"): dash_save, ("POST", "dash/refresh"): dash_refresh, ("POST", "dash/publish"): dash_publish, ("POST", "dash/schedule"): dash_schedule, ("POST", "dash/delete"): dash_delete, ("GET", "spaces"): spaces_mine, ("GET", "prefs"): prefs_get, ("PUT", "prefs"): prefs_put, ("GET", "slash"): slash,
+    ("GET", "themes"): themes_list, ("POST", "themes/save"): theme_save, ("POST", "themes/delete"): theme_delete, ("GET", "usage"): usage_get, ("GET", "usage/sessions"): usage_sessions, ("GET", "usage/session"): usage_session, ("POST", "spaces/publish"): space_publish, ("GET", "dash"): dash_list, ("GET", "dash/get"): dash_get, ("POST", "dash/save"): dash_save, ("POST", "dash/refresh"): dash_refresh, ("POST", "dash/publish"): dash_publish, ("POST", "dash/schedule"): dash_schedule, ("POST", "dash/delete"): dash_delete,
+    ("GET", "apps"): apps_list, ("GET", "apps/get"): apps_get, ("GET", "apps/guide"): apps_guide, ("POST", "apps/save"): apps_save, ("POST", "apps/starter"): apps_starter,
+    ("POST", "apps/update"): apps_update, ("POST", "apps/delete"): apps_delete, ("GET", "apps/zip"): apps_zip, ("POST", "apps/publish"): apps_publish,
+    ("GET", "apps/hub"): apps_hub, ("POST", "apps/install"): apps_install, ("POST", "apps/call"): apps_call, ("GET", "spaces"): spaces_mine, ("GET", "prefs"): prefs_get, ("PUT", "prefs"): prefs_put, ("GET", "slash"): slash,
     ("GET", "works"): works, ("GET", "works/get"): work_get, ("POST", "works/save"): work_save, ("POST", "works/delete"): work_delete,
     ("POST", "works/enable"): work_enable, ("GET", "works/nodes"): work_nodes, ("GET", "works/presets"): presets_list, ("GET", "works/credentials"): credentials_list, ("POST", "works/credentials/save"): credentials_save, ("POST", "works/credentials/delete"): credentials_delete, ("POST", "works/presets/save"): presets_save, ("POST", "works/presets/delete"): presets_delete, ("POST", "nodes/run"): node_run, ("POST", "works/env/check"): env_check, ("POST", "works/env/install"): env_install, ("GET", "works/env/job"): env_job, ("POST", "works/env/cancel"): env_cancel, ("GET", "works/envs"): env_list, ("POST", "works/magic"): work_magic, ("POST", "works/try"): work_try, ("GET", "works/try/status"): work_try_status, ("GET", "works/chatruns"): work_chat_runs, ("GET", "works/active"): work_active, ("GET", "works/files"): work_files, ("POST", "works/open"): work_open, ("POST", "works/rerun"): work_rerun, ("POST", "works/stop"): work_stop, ("GET", "works/log"): work_log, ("GET", "project/info"): project_info, ("POST", "works/generate"): work_generate, ("POST", "works/make"): work_make, ("POST", "works/restore"): work_restore, ("POST", "works/rename"): work_rename, ("POST", "works/generate/start"): work_generate_start, ("GET", "works/generate/status"): work_generate_status, ("POST", "works/run"): work_run, ("GET", "works/runs"): work_runs, ("POST", "works/export"): work_export, ("GET", "works/export-info"): work_export_info, ("GET", "works/samples"): work_samples, ("GET", "works/workflows"): work_workflows, ("POST", "works/import"): work_import,
     ("GET", "works/run"): work_run_get, ("GET", "nodes/local"): nodes_local, ("GET", "nodes/starter"): nodes_starter, ("POST", "nodes/save"): nodes_save, ("POST", "nodes/delete"): nodes_delete,

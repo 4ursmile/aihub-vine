@@ -1127,7 +1127,7 @@ class App:
         if p.startswith("/hub/"):
             return await self.hub_page(req, reader, w)
         raw, sess = self.session(req)
-        if p.startswith(("/w/", "/d/")):                         # a chat's files / a dashboard: signed paths, routed to the person's server
+        if p.startswith(("/w/", "/d/", "/m/")):                  # a chat's files / a dashboard / a mini app: signed paths, routed to the person's server
             key = "/".join(p.split("/", 4)[:4])
             name = sess["u"] if sess else self.s.wmap.get(key)
             if not name:

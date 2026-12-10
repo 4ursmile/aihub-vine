@@ -1794,6 +1794,8 @@ def build_parser():
         arg("--reopen", action="store_true", help="resolve: mark it open again."),
         arg("--bare", action="store_true", help="url: a link without the hub header and footer (for embedding)."),
         arg("--mine", action="store_true", help="list: only my spaces."),
+        arg("--shared", action="store_true", help="list/search: only spaces other people shared with me or my groups."),
+        arg("--tag", help="list/top/search: only spaces with this exact tag (e.g. miniapp)."),
         arg("--since", type=float, metavar="UNIX_TIME", help="list: only spaces changed at or after this time, oldest change first (for mirrors and sync)."),
         arg("--limit", type=int, default=30, help="list/top/search: how many (default 30)."),
         arg("-o", "--output", help="get: file to save."),

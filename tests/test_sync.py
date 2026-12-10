@@ -199,6 +199,29 @@ class DashboardV2(unittest.TestCase):
         self.assertIn("mbp", d["options"]["hosts"])
         self.assertEqual(d["top_components"][0]["name"], "skill:a")
 
+    def test_multi_value_filters_group_filter_and_full_lists(self):
+        self.assertEqual(self.get("/dashboard", host="pc,mbp").json()["totals"]["use"], 3)          # any of them
+        self.assertEqual(self.get("/dashboard", package="alpha,beta").json()["totals"]["use"], 3)
+        self.assertEqual(self.get("/dashboard", type="mcp").json()["totals"]["use"], 1)
+        self.assertEqual(self.get("/dashboard", source="claude,codex").json()["totals"]["use"], 3)
+        self.assertEqual(self.get("/dashboard", package="alpha,nope").status_code, 404)
+        self.assertEqual(self.get("/dashboard", group="x").status_code, 400)
+        uid = self.r.user_by_name("root")["id"]
+        self.r.db.conn().execute("INSERT INTO users(username,password_hash,role,status,created) VALUES('alice','x','user','active',0)")
+        self.r.db.conn().commit()
+        gid = self.r.group_create("team", "")
+        self.r.group_member_add(gid, [self.r.user_by_name("alice")["id"], uid])
+        d = self.get("/dashboard", group=str(gid)).json()
+        self.assertEqual(d["totals"], {"use": 1})                                                  # only alice's event
+        self.assertEqual(self.get("/dashboard/events", group=str(gid)).json()["total"], 1)
+        self.assertIn({"id": gid, "name": "team", "members": 2}, d["options"]["groups"])
+        a = self.get("/dashboard").json()
+        self.assertEqual(len(a["users"]), 3)                                                       # every person, with what they used
+        al = next(x for x in a["users"] if x["name"] == "alice")
+        self.assertEqual((al["uses"], al["packages"], al["tool_list"], al["package_list"]), (1, 1, [{"name": "claude", "count": 1}], [{"name": "alpha", "count": 1}]))
+        self.assertEqual({x["name"]: (x["uses"], x["users"]) for x in a["top_packages"]}, {"alpha": (2, 2), "beta": (1, 1)})
+        self.assertEqual([(x["name"], x["uses"], x["users"], x["packages"]) for x in a["by_source"]], [("claude", 3, 3, 2)])
+
     def test_os_filter_chart_and_audit(self):
         d = self.get("/dashboard", days=30).json()
         self.assertEqual({x["name"]: x["count"] for x in d["by_os"]}, {"macOS": 2, "Windows": 1})

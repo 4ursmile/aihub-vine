@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 
-from . import auth, dashboards, freechat, harness, store
+from . import auth, dashboards, freechat, harness, miniapps, store
 from .aihub import HOME, CLAUDE_HOME, CLAUDE_MISSING, _json, claude_bin, claude_cmd, settings_path
 
 MODES = {"auto": "auto", "edits": "acceptEdits", "plan": "plan", "ask": "dontAsk", "bypass": "bypassPermissions"}
@@ -50,6 +50,8 @@ and credential sets are kept), give new nodes new ids, leave secret fields out. 
 Data: the user's databases (Data Studio connections) are your tools: mcp__aihub-data__query (read-only SQL on a named connection, rows back at once),
 mcp__aihub-data__schema and mcp__aihub-data__connections; the connection names are in their descriptions. For a data question call them directly
 (never ask for credentials, never look for config files); answer from real rows. Scripts can use `{SQL_CLI} query CONN "SELECT ..." [--limit N]`. For a dashboard the user keeps (it shows in the sidebar, refreshes from the database, publishes as a Space, refreshes on a schedule) read {G_DASH} first.
+Mini apps: for a tool the user will open again (an uploader, a form, a column mapper, a button that runs a work) build a mini app: it lives
+under Mini apps / the sidebar, can use their files, works, data and the model, and can be shared on the hub. Read {G_APPS} first.
 Earlier chats: when the user refers to an earlier conversation ("like last time", "the report we made"), run `{CHAT_CLI} search WORDS` and
 `{CHAT_CLI} show ID` to read it instead of guessing.{MEM_LINE}
 Notebooks: the user's Jupyter servers live on the Notebook page. `{NB_CLI} servers`, `{NB_CLI} ls SERVER [FOLDER]` and `{NB_CLI} run SERVER PATH [--param k=v ...] [--timeout S]` run a notebook on a fresh kernel and print every cell's output and its `result` variable; answer from those real outputs."""
@@ -187,7 +189,7 @@ def build_system(extra="", soul=None):
     line, extra = _lazy_extra(extra or "")
     g = {k: _guide(k, v) or "(not available)" for k, v in GUIDES.items()}
     parts = [CANVAS_HELP.replace("{WORKS_GUIDE}", os.path.join(HOME(), "ui", "works-guide.md")).replace("{WORKS_DIR}", os.path.join(HOME(), "ui", "works")).replace("{G_DIAGRAMS}", g["diagrams"])
-             .replace("{SQL_CLI}", sql_cli()).replace("{CHAT_CLI}", chat_cli()).replace("{MEM_LINE}", " Your memory folder is shared by every chat here: keep in it what the user will want remembered next time." if memory_dir() else "").replace("{G_DASH}", dashboards.guide_path() or "(not available)").replace("{NB_CLI}", "%s %s" % (sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "nbcli.py"))).replace("{G_DOCS}", g["documents"]).replace("{G_EXTRA}", line)]
+             .replace("{SQL_CLI}", sql_cli()).replace("{CHAT_CLI}", chat_cli()).replace("{MEM_LINE}", " Your memory folder is shared by every chat here: keep in it what the user will want remembered next time." if memory_dir() else "").replace("{G_DASH}", dashboards.guide_path() or "(not available)").replace("{G_APPS}", miniapps.guide_path() or "(not available)").replace("{NB_CLI}", "%s %s" % (sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "nbcli.py"))).replace("{G_DOCS}", g["documents"]).replace("{G_EXTRA}", line)]
     try:
         if soul is None:
             with open(os.path.join(HOME(), "knowledge", "soul.md"), encoding="utf-8") as f:

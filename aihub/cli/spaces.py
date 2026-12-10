@@ -105,6 +105,10 @@ def _list(a, sort):
         q["q"] = a.query
     if getattr(a, "mine", False):
         q["mine"] = "true"
+    if getattr(a, "shared", False):
+        q["shared"] = "true"
+    if getattr(a, "tag", None):
+        q["tag"] = a.tag
     if getattr(a, "since", None) is not None:          # spaces changed since then, oldest first (an older hub ignores it: newest first)
         q["since"] = a.since
     res = api.call("GET", "/spaces?" + urllib.parse.urlencode(q))
@@ -126,7 +130,7 @@ def cli(a):
         a.path, a.name = a.target, a.extra
         return _publish(a)
     if act in ("list", "top", "search"):
-        a.query = a.extra if act == "search" else None
+        a.query = " ".join(x for x in (a.target, a.extra) if x) if act == "search" else None     # `space search WORDS`: the words land in TARGET
         if act == "search" and not a.query:
             raise ValueError("aihub space search WORDS")
         return _list(a, "top" if act == "top" else "new" if act == "list" else "top")

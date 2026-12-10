@@ -1232,8 +1232,8 @@ const Donut = ({ items, f = fmt }) => { const tot = items.reduce((a, b) => a + b
 
 const OS_PAL = ["var(--blue)", "var(--green)", "var(--orange)", "var(--red)", "var(--fg-3)"];
 const osColors = (names) => Object.fromEntries(names.map((n, i) => [n, OS_PAL[i % 5]]));
-const DASH_KEYS = ["package", "type", "user", "source", "kind", "identity", "host", "os", "q"];
-const DASH_LABEL = { package: "Package", type: "Type", user: "Person", source: "Tool", kind: "Event", identity: "Identity", host: "Device", os: "OS", q: "Search" };
+const DASH_KEYS = ["group", "package", "type", "user", "source", "kind", "identity", "host", "os", "q"];      // all but identity / q take a comma list
+const DASH_LABEL = { group: "Group", package: "Package", type: "Type", user: "Person", source: "Tool", kind: "Event", identity: "Identity", host: "Device", os: "OS", q: "Search" };
 const DASH_KINDS = ["use", "install", "update", "uninstall", "error", "publish"];
 const dashParams = () => { const q = new URLSearchParams((store.route.split("?")[1]) || ""); const o = { days: +q.get("days") || 30, from: q.get("from") || "", to: q.get("to") || "", tab: q.get("tab") || "overview", page: +q.get("page") || 1 }; DASH_KEYS.forEach((k) => (o[k] = q.get(k) || "")); return o; };
 const dashHash = (o) => { const q = new URLSearchParams(); if (o.from || o.to) { if (o.from) q.set("from", o.from); if (o.to) q.set("to", o.to); } else if (o.days !== 30) q.set("days", o.days); DASH_KEYS.forEach((k) => o[k] && q.set(k, o[k])); if (o.tab !== "overview") q.set("tab", o.tab); if (o.page > 1) q.set("page", o.page); const t = q.toString(); return "/dashboard" + (t ? "?" + t : ""); };
@@ -1245,75 +1245,151 @@ function Heatmap({ grid }) {
   return html`<div class="heat" role="img" aria-label="Activity by weekday and hour, UTC"><span></span>${[0, 6, 12, 18].map((h) => html`<span key=${h} class="xs mut3" style=${`grid-column:${h + 2} / span 6`}>${String(h).padStart(2, "0")}:00</span>`)}${cells}</div>`;
 }
 
-// ---------- dashboard PDF report: summary -> trend -> breakdown -> notes. Built as a static HTML string (inline SVG, literal colours),
-// printed from a hidden iframe so the browser's "Save as PDF" produces it; no library, no network, nothing leaves the page.
+// ---------- multi-select filter: a dropdown of checkboxes (filter, select shown, clear, invert, only), applied once. picked [] = any value.
+function MultiPick({ label, items, picked, onApply }) {
+  const ref = useRef(null), id = useRef("mp" + Math.random().toString(36).slice(2, 8)).current;
+  const all = [...items, ...picked.filter((p) => !items.some((i) => i.id === p)).map((p) => ({ id: p, name: p }))];   // a value from the link stays pickable
+  const [open, setOpen] = useState(false); const [q, setQ] = useState(""); const [draft, setDraft] = useState(() => new Set(picked));
+  useEffect(() => { setDraft(new Set(picked)); }, [picked.join(","), open]);
+  useEffect(() => { if (!open) return; const k = (e) => { if (e.key === "Escape") setOpen(false); }; const m = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+    addEventListener("keydown", k); document.addEventListener("mousedown", m); return () => { removeEventListener("keydown", k); document.removeEventListener("mousedown", m); }; }, [open]);
+  const fl = q.trim().toLowerCase(), rows = all.filter((i) => !fl || String(i.name).toLowerCase().includes(fl) || String(i.id).toLowerCase().includes(fl));
+  const change = (fn) => setDraft((d) => { const n = new Set(d); fn(n); return n; });
+  const flip = (v) => change((n) => (n.has(v) ? n.delete(v) : n.add(v)));
+  const names = all.filter((i) => picked.includes(i.id)).map((i) => i.name);
+  const same = draft.size === picked.length && picked.every((x) => draft.has(x));
+  const apply = () => { onApply(all.filter((i) => draft.has(i.id)).map((i) => i.id).join(",")); setOpen(false); };
+  return html`<div class="mp" ref=${ref}><button type="button" class=${"btn sec sm gp-open" + (picked.length ? " mp-on" : "")} aria-expanded=${open} aria-controls=${id} onClick=${() => setOpen(!open)}>${label}<b>${!picked.length ? "Any" : picked.length === 1 ? names[0] || picked[0] : picked.length + " selected"}</b><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style=${open ? "transform:rotate(180deg)" : ""}><path d="M2 4l4 4 4-4"/></svg></button>
+    ${open && html`<div class="gp-panel" id=${id} role="group" aria-label=${"Choose " + label.toLowerCase()}>
+      <div class="gp-tools"><div class="gp-find"><${Search} value=${q} onInput=${setQ} ph=${"Filter " + all.length + " " + (all.length === 1 ? "value" : "values")} /></div>
+        <button type="button" class="btn sec sm" onClick=${() => change((n) => rows.forEach((i) => n.add(i.id)))}>Select${fl ? " shown" : " all"}</button>
+        <button type="button" class="btn sec sm" onClick=${() => change((n) => rows.forEach((i) => n.delete(i.id)))}>Clear${fl ? " shown" : ""}</button>
+        <button type="button" class="btn sec sm" onClick=${() => change((n) => rows.forEach((i) => (n.has(i.id) ? n.delete(i.id) : n.add(i.id))))}>Invert</button></div>
+      <div class="gp-list" tabindex="0" role="region" aria-label=${label + ", scrollable"}>${rows.map((i) => html`<label class=${"gp-row" + (draft.has(i.id) ? " on" : "")} key=${i.id}>
+          <input type="checkbox" class="chk" checked=${draft.has(i.id)} onChange=${() => flip(i.id)} /><span class="gp-n">${i.name}</span>${i.sub ? html`<span class="xs mut3">${i.sub}</span>` : ""}
+          <button type="button" class="gp-only" title=${"Only " + i.name} onClick=${(e) => { e.preventDefault(); setDraft(new Set([i.id])); }}>Only</button></label>`)}
+        ${!rows.length && html`<p class="kn-none">${all.length ? `Nothing matches “${q}”.` : "No values in this period."}</p>`}</div>
+      <div class="gp-foot"><span class="sm mut" aria-live="polite">${draft.size ? draft.size + " of " + all.length + " selected" : "None selected = any"}</span><span class="sp"></span>
+        <button type="button" class="btn sec sm" onClick=${() => setOpen(false)}>Cancel</button><button type="button" class="btn sm" disabled=${same} onClick=${apply}>Apply</button></div></div>`}</div>`;
+}
+
+// a full ranking: every row (no top-N cut), scrollable with a sticky header, ranked by any number column, filterable by name
+const nfull = (v) => Number(v || 0).toLocaleString();
+function RankTable({ rows, cols, label, name, cell, sub, empty = "No data in this period.", color = "var(--blue)", h = 420 }) {
+  const [by, setBy] = useState(cols[0].k); const [q, setQ] = useState("");
+  const all = rows || [], col = cols.find((c) => c.k === by) || cols[0], fl = q.trim().toLowerCase();
+  if (!all.length) return html`<p class="mut sm">${empty}</p>`;
+  const ranked = [...all].sort((a, b) => (+b[by] || 0) - (+a[by] || 0) || String(name(a)).localeCompare(String(name(b)))).map((r, i) => [r, i + 1]);
+  const shown = ranked.filter(([r]) => !fl || String(name(r)).toLowerCase().includes(fl) || (sub && String(sub(r) || "").toLowerCase().includes(fl)));
+  const tot = all.reduce((a, r) => a + (+r[by] || 0), 0), mx = Math.max(1e-9, ...all.map((r) => +r[by] || 0)), share = col.share !== false;
+  return html`<div class="stack" style="gap:8px"><div class="row" style="gap:8px">${all.length > 8 && html`<input class="field rt-find" type="search" placeholder=${"Filter " + all.length + " rows"} aria-label=${"Filter " + label} value=${q} onInput=${(e) => setQ(e.target.value)} />`}
+      <span class="xs mut3">${fl ? shown.length + " of " + all.length : plural(all.length, "row")} · ranked by ${col.l.toLowerCase()} · click a column to re-rank</span></div>
+    <div class="tscroll rt" style=${"max-height:" + h + "px"} tabindex="0" role="region" aria-label=${label + " ranking, scrollable"}><table><thead><tr><th>#</th><th>${label}</th>
+      ${cols.map((c) => html`<th key=${c.k} style="text-align:right"><button class=${"chip" + (by === c.k ? " on" : "")} aria-pressed=${by === c.k} onClick=${() => setBy(c.k)}>${c.l}${by === c.k ? " ↓" : ""}</button></th>`)}<th style="min-width:7rem">${share ? "Share" : ""}</th></tr></thead>
+      <tbody>${shown.map(([r, i]) => html`<tr key=${String(name(r)) + "|" + (r.package || "")}><td class="mut sm">${i}</td><td>${cell ? cell(r) : name(r)}${sub && sub(r) ? html`<div class="xs mut3 rt-sub">${sub(r)}</div>` : ""}</td>
+        ${cols.map((c) => html`<td key=${c.k} class=${c.k === by ? "" : "mut"} style="text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap">${(c.f || nfull)(r[c.k], r)}</td>`)}
+        <td>${share ? html`<div class="row" style="gap:6px;flex-wrap:nowrap"><span class="ht" style="flex:1;min-width:3rem"><i style=${`width:${Math.max(2, (+r[by] || 0) / mx * 100)}%;background:${color}`}></i></span><span class="xs mut3" style="width:3rem;text-align:right">${tot ? ((+r[by] || 0) / tot * 100).toFixed(1) + "%" : "–"}</span></div>` : ""}</td></tr>`)}</tbody></table>
+      ${!shown.length && html`<p class="kn-none">Nothing matches “${q}”.</p>`}</div></div>`;
+}
+
+// ---------- PDF reports (dashboard and usage): a static HTML string (inline SVG, literal colours) printed from a hidden iframe, so the
+// browser's "Save as PDF" produces it; no library, no network, nothing leaves the page. Every table is the full list: nothing is cut.
 const rEsc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const RC = { use: "#0a64d6", install: "#1a8f43", update: "#c26a00", error: "#c9302c", uninstall: "#6b7280", publish: "#7c3aed" };
-function reportHtml(D, f, brand) {
-  const t = D.totals || {}, pv = D.previous || {}, sum = (o) => Object.values(o).reduce((a, b) => a + (+b || 0), 0), n = (v) => Number(v || 0).toLocaleString("en-US");
+const rN = (v) => Number(v || 0).toLocaleString("en-US");
+const rPc = (a, b) => (b ? (a / b * 100).toFixed(1) + "%" : "–");
+const rTs = (t) => (t ? new Date(t * 1000).toISOString().slice(0, 16).replace("T", " ") : "–");
+// head: labels; a leading ">" right-aligns that column (numbers)
+const rTable = (head, rows, cls = "") => rows.length ? `<table class="${cls}"><thead><tr>${head.map((h) => `<th${h[0] === ">" ? ' class="r"' : ""}>${rEsc(h.replace(/^>/, ""))}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table>` : `<p class="mut">No data in this view.</p>`;
+const rRow = (cells) => `<tr>${cells.map((c) => (Array.isArray(c) ? `<td class="r">${c[0]}</td>` : `<td>${c}</td>`)).join("")}</tr>`;    // [x] = a number cell
+const rBar = (pc, color = "#0a64d6") => `<div class="bar"><i style="width:${Math.max(1.5, pc * 100).toFixed(1)}%;background:${color}"></i></div>`;
+function rLine(days, ks, colors, axis = (v) => fmt(v), labels = {}) {
+  if (!days.length || !ks.length || !days.some((d) => ks.some((k) => d[k]))) return `<p class="mut">No activity in this period.</p>`;
+  const W = 700, H = 200, P = { l: 44, r: 8, t: 8, b: 22 }, c = days.length, mx = Math.max(1e-9, ...days.map((d) => Math.max(...ks.map((k) => +d[k] || 0)))), top = mx >= 4 ? Math.ceil(mx / 4) * 4 : mx;
+  const x = (i) => P.l + (c < 2 ? 0 : i * (W - P.l - P.r) / (c - 1)), y = (v) => P.t + (H - P.t - P.b) * (1 - v / top), step = Math.ceil(c / 8);
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%">${[0, 1, 2, 3, 4].map((i) => `<line x1="${P.l}" x2="${W - P.r}" y1="${y(top * i / 4)}" y2="${y(top * i / 4)}" stroke="#e5e7eb"/><text x="${P.l - 5}" y="${y(top * i / 4) + 3}" text-anchor="end" font-size="9" fill="#6b7280">${rEsc(axis(top * i / 4))}</text>`).join("")}`
+    + days.map((d, i) => i % step === 0 ? `<text x="${x(i)}" y="${H - 6}" text-anchor="middle" font-size="9" fill="#6b7280">${rEsc(d.date.slice(5))}</text>` : "").join("")
+    + ks.map((k) => `<path d="${days.map((d, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(+d[k] || 0).toFixed(1)}`).join("")}" fill="none" stroke="${colors[k]}" stroke-width="1.8" stroke-linejoin="round"/>${c < 3 ? days.map((d, i) => `<circle cx="${x(i)}" cy="${y(+d[k] || 0)}" r="3" fill="${colors[k]}"/>`).join("") : ""}`).join("")
+    + `</svg><div class="legend">${ks.map((k) => `<span><i style="background:${colors[k]}"></i>${rEsc(labels[k] || k)}</span>`).join("")}</div>`;
+}
+const REPORT_CSS = `@page{size:A4;margin:14mm 12mm}*{box-sizing:border-box}body{font:11.5px/1.5 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;color:#111827;margin:0;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+header{border-bottom:3px solid #0a64d6;padding-bottom:10px;margin-bottom:14px}h1{font-size:24px;margin:0}h2{font-size:15px;margin:22px 0 8px;padding-bottom:4px;border-bottom:1px solid #d1d5db;break-after:avoid}h2 b{color:#0a64d6;margin-right:6px}h3{font-size:12px;margin:14px 0 6px;break-after:avoid}
+.meta{color:#6b7280;font-size:11px;margin-top:4px}.mut{color:#6b7280}.small{font-size:10px}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px;margin:10px 0}.kpi{border:1px solid #d1d5db;border-radius:6px;padding:8px;break-inside:avoid}
+.kpi span{display:block;font-size:9.5px;color:#6b7280;text-transform:uppercase;letter-spacing:.04em}.kpi b{display:block;font-size:18px}.kpi em{font-style:normal;font-size:10px;color:#6b7280}.up{color:#1a8f43!important}.down{color:#c9302c!important}
+ul{margin:6px 0;padding-left:18px}li{margin:3px 0}table{width:100%;border-collapse:collapse;margin:4px 0;break-inside:auto}thead{display:table-header-group}tr{break-inside:avoid}
+th,td{padding:3px 5px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top;overflow-wrap:anywhere;word-break:break-word}th{font-size:9px;color:#6b7280;text-transform:uppercase;background:#f3f4f6}td{font-size:10.5px}.r{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.bar{height:4px;background:#e5e7eb;border-radius:2px;margin-top:3px}.bar i{display:block;height:4px;border-radius:2px}.legend{display:flex;gap:14px;font-size:10px;color:#6b7280}.legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:18px}.heat td{height:13px;padding:0;border:1px solid #fff;background:#f3f4f6}.heat th{padding:1px 2px;font-size:8px;background:none;border:0}
+.list{font-size:9.5px;color:#374151}.hint{border-left:3px solid #c26a00;padding:4px 10px;margin:6px 0;break-inside:avoid}.hint.info{border-color:#0a64d6}.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:9.5px}
+.flag{display:inline-block;border-radius:3px;padding:0 4px;margin-right:3px;font-size:9px;background:#f3f4f6}footer{margin-top:22px;border-top:1px solid #d1d5db;padding-top:6px;color:#6b7280;font-size:10px}.pb{break-before:page}`;
+const rDoc = (title, head, body, brand, now) => `<!doctype html><html><head><meta charset="utf-8"><title>${rEsc(title)}</title><style>${REPORT_CSS}</style></head><body>${head}${body}<footer>${rEsc(brand.name || "AI Hub")} · generated on ${now}</footer></body></html>`;
+const rNow = () => new Date().toISOString().replace("T", " ").slice(0, 16) + " UTC";
+const rFindings = (F) => `<h3>Key findings</h3><ul>${F.map((x) => `<li>${rEsc(x)}</li>`).join("")}</ul>`;
+function printHtml(doc) {
+  const fr = document.createElement("iframe"); fr.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0"; fr.setAttribute("aria-hidden", "true");
+  fr.onload = () => { try { fr.contentWindow.focus(); fr.contentWindow.print(); } finally { setTimeout(() => fr.remove(), 60000); } };
+  fr.srcdoc = doc; document.body.appendChild(fr);
+}
+
+// dashboard report: summary -> trend -> tools -> people -> packages -> components -> other breakdowns -> daily appendix -> notes
+function reportHtml(D, f, brand, filterText) {
+  const t = D.totals || {}, pv = D.previous || {}, sum = (o) => Object.values(o).reduce((a, b) => a + (+b || 0), 0), n = rN;
   const total = sum(t), prevTotal = sum(pv), errRate = total ? (t.error || 0) / total : 0;
   const pct = (a, b) => (b ? Math.round((a - b) / b * 100) : null);
   const chg = (a, b) => { const p = pct(a, b); return p === null ? (a ? "new" : "–") : (p >= 0 ? "▲ " : "▼ ") + Math.abs(p) + "%"; };
   const cls = (a, b, inv) => { const p = pct(a, b); return p === null || p === 0 ? "" : ((p > 0) !== !!inv) ? "up" : "down"; };
-  const share = (items) => { const s = items.reduce((a, b) => a + b.count, 0); return items.map((i) => ({ ...i, pc: s ? i.count / s : 0 })); };
-  const table = (head, rows) => rows.length ? `<table><thead><tr>${head.map((h, i) => `<th${i ? ' class="r"' : ""}>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table>` : `<p class="mut">No data in this period.</p>`;
-  const ranking = (items, label, limit = 10) => table(["#", label, "Events", "Share"], share(items.slice(0, limit)).map((i, k) => `<tr><td class="mut">${k + 1}</td><td>${rEsc(i.name)}<div class="bar"><i style="width:${Math.max(2, i.pc * 100)}%"></i></div></td><td class="r">${n(i.count)}</td><td class="r">${(i.pc * 100).toFixed(1)}%</td></tr>`));
-  const split = (items, label) => table([label, "Events", "Share"], share(items).map((i) => `<tr><td>${rEsc(i.name)}</td><td class="r">${n(i.count)}</td><td class="r">${(i.pc * 100).toFixed(1)}%</td></tr>`));
-  const days = D.daily || [], ks = ["use", "install", "error"].filter((k) => days.some((d) => d[k]));
-  const chart = (() => { if (!days.length || !ks.length) return `<p class="mut">No activity in this period.</p>`;
-    const W = 700, H = 200, P = { l: 38, r: 8, t: 8, b: 22 }, c = days.length, mx = Math.max(1, ...days.map((d) => Math.max(...ks.map((k) => d[k] || 0)))), top = Math.ceil(mx / 4) * 4 || 4;
-    const x = (i) => P.l + (c < 2 ? 0 : i * (W - P.l - P.r) / (c - 1)), y = (v) => P.t + (H - P.t - P.b) * (1 - v / top), step = Math.ceil(c / 8);
-    return `<svg viewBox="0 0 ${W} ${H}" width="100%">${[0, 1, 2, 3, 4].map((i) => `<line x1="${P.l}" x2="${W - P.r}" y1="${y(top * i / 4)}" y2="${y(top * i / 4)}" stroke="#e5e7eb"/><text x="${P.l - 5}" y="${y(top * i / 4) + 3}" text-anchor="end" font-size="9" fill="#6b7280">${rEsc(fmt(top * i / 4))}</text>`).join("")}`
-      + days.map((d, i) => i % step === 0 ? `<text x="${x(i)}" y="${H - 6}" text-anchor="middle" font-size="9" fill="#6b7280">${rEsc(d.date.slice(5))}</text>` : "").join("")
-      + ks.map((k) => `<path d="${days.map((d, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(d[k] || 0).toFixed(1)}`).join("")}" fill="none" stroke="${RC[k]}" stroke-width="1.8" stroke-linejoin="round"/>${c < 3 ? days.map((d, i) => `<circle cx="${x(i)}" cy="${y(d[k] || 0)}" r="3" fill="${RC[k]}"/>`).join("") : ""}`).join("")
-      + `</svg><div class="legend">${ks.map((k) => `<span><i style="background:${RC[k]}"></i>${k}</span>`).join("")}</div>`; })();
+  const share = (items, k = "count") => { const s = items.reduce((a, b) => a + (+b[k] || 0), 0); return items.map((i) => ({ ...i, pc: s ? (+i[k] || 0) / s : 0 })); };
+  const split = (items, label) => rTable([label, ">Events", ">People", ">Share"], share(items).map((i) => rRow([rEsc(i.name), [n(i.count)], [i.users == null ? "–" : n(i.users)], [(i.pc * 100).toFixed(1) + "%"]])));
+  const days = D.daily || [], ks = ["use", "install", "update", "error", "publish"].filter((k) => days.some((d) => d[k]));
   const WD = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"], grid = D.heatmap || [], gmx = Math.max(1, ...grid.flat());
   const heat = grid.length ? `<table class="heat"><thead><tr><th></th>${Array.from({ length: 24 }, (_, h) => `<th>${h % 3 ? "" : String(h).padStart(2, "0")}</th>`).join("")}</tr></thead><tbody>${grid.map((row, d) => `<tr><th>${WD[d].slice(0, 3)}</th>${row.map((v) => `<td style="background:rgba(10,100,214,${v ? (0.12 + 0.8 * v / gmx).toFixed(2) : 0})"></td>`).join("")}</tr>`).join("")}</tbody></table><p class="mut small">Weekday by hour, UTC. Darker means more events.</p>` : "";
-  // key findings: plain sentences computed from the same numbers, so the summary and the tables cannot disagree
-  const peak = days.reduce((a, d) => (sum(Object.fromEntries(Object.entries(d).filter(([k]) => k !== "date"))) > (a.v || 0) ? { d: d.date, v: sum(Object.fromEntries(Object.entries(d).filter(([k]) => k !== "date"))) } : a), {});
+  const dayTotal = (d) => Object.entries(d).reduce((a, [k, v]) => (k === "date" ? a : a + (+v || 0)), 0);
+  const peak = days.reduce((a, d) => (dayTotal(d) > (a.v || 0) ? { d: d.date, v: dayTotal(d) } : a), {});
   let pd = 0, ph = 0, pvv = 0; grid.forEach((row, d) => row.forEach((v, h) => { if (v > pvv) { pvv = v; pd = d; ph = h; } }));
   const tp = share(D.top_packages || []), top3 = tp.slice(0, 3).reduce((a, b) => a + b.pc, 0), os = share(D.by_os || []), idn = share(D.by_identity || []);
+  const users = share(D.users || []), tools = share(D.by_source || []), comps = share(D.top_components || []);
+  const top5 = users.slice(0, 5).reduce((a, b) => a + b.pc, 0), calls = [...users].map((u) => +u.uses || 0).sort((a, b) => a - b), med = calls.length ? calls[calls.length >> 1] : 0;
   const F = [];
-  F.push(`${n(total)} events were recorded (${chg(total, prevTotal)} vs the previous period of the same length), from ${n(D.active_users)} active people on ${n(D.clients)} devices across ${n(D.active_packages)} packages.`);
+  F.push(`${n(total)} events were recorded (${chg(total, prevTotal)} vs the previous period of the same length), from ${n(D.active_users)} active people on ${n(D.clients)} devices across ${n(D.active_packages)} packages and ${n(tools.length)} tools.`);
   if (t.use) F.push(`Tools were called ${n(t.use)} times${pv.use !== undefined ? ` (${chg(t.use, pv.use || 0)})` : ""}; ${n(t.install || 0)} installs and ${n(t.publish || 0)} publishes.`);
   if (total) F.push(`Errors make up ${(errRate * 100).toFixed(1)}% of events (${n(t.error || 0)}, ${chg(t.error || 0, pv.error || 0)} vs prior)${errRate > 0.05 ? ", above the 5% level worth investigating" : ", within a healthy range"}.`);
+  if (tools.length) F.push(`The most used tool is ${tools[0].name}: ${n(tools[0].count)} events (${(tools[0].pc * 100).toFixed(0)}%), ${n(tools[0].uses)} calls by ${n(tools[0].users)} people.${tools.length > 1 ? ` ${tools.slice(1).map((x) => `${x.name}: ${n(x.users)} people, ${n(x.uses)} calls`).join("; ")}.` : ""}`);
+  if (users.length) F.push(`${users[0].name} is the most active person (${n(users[0].count)} events, ${(users[0].pc * 100).toFixed(0)}% of all); the top ${Math.min(5, users.length)} people account for ${(top5 * 100).toFixed(0)}%. The median person made ${n(med)} calls.`);
+  const withErr = users.filter((u) => u.errors > 0).length; if (withErr) F.push(`${n(withErr)} of ${n(users.length)} people hit at least one error.`);
   if (peak.d) F.push(`Busiest day: ${peak.d} with ${n(peak.v)} events.${pvv ? ` Busiest slot: ${WD[pd]} around ${String(ph).padStart(2, "0")}:00 UTC.` : ""}`);
-  if (tp.length) F.push(`The most used package is ${tp[0].name} (${(tp[0].pc * 100).toFixed(0)}% of package usage); the top ${Math.min(3, tp.length)} account for ${(top3 * 100).toFixed(0)}%${top3 > 0.8 && tp.length > 3 ? ", so usage is concentrated" : ""}.`);
+  if (tp.length) { const reach = [...tp].sort((a, b) => (b.users || 0) - (a.users || 0))[0]; F.push(`The most used package is ${tp[0].name} (${(tp[0].pc * 100).toFixed(0)}% of package events); the top ${Math.min(3, tp.length)} account for ${(top3 * 100).toFixed(0)}%${top3 > 0.8 && tp.length > 3 ? ", so usage is concentrated" : ""}. Widest reach: ${reach.name} (${n(reach.users)} people).`); }
   if (os.length) F.push(`Most common OS: ${os[0].name} (${(os[0].pc * 100).toFixed(0)}%).`);
   const anon = idn.find((i) => /anon/i.test(i.name)); if (anon) F.push(`${(anon.pc * 100).toFixed(0)}% of events come from anonymous (not signed-in) users.`);
-  const filt = DASH_KEYS.filter((k) => f[k]).map((k) => `${DASH_LABEL[k]}: ${rEsc(f[k])}`);
   const kpi = (l, a, b, inv) => `<div class="kpi"><span>${l}</span><b>${n(a)}</b><em class="${cls(a, b, inv)}">${chg(a, b)} vs prior</em></div>`;
-  const now = new Date().toISOString().replace("T", " ").slice(0, 16) + " UTC";
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${rEsc((brand.name || "AI Hub") + " usage report " + D.filters.from + " to " + D.filters.to)}</title><style>
-@page{size:A4;margin:16mm 14mm}*{box-sizing:border-box}body{font:12px/1.5 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;color:#111827;margin:0;-webkit-print-color-adjust:exact;print-color-adjust:exact}
-header{border-bottom:3px solid #0a64d6;padding-bottom:10px;margin-bottom:14px}h1{font-size:24px;margin:0}h2{font-size:15px;margin:22px 0 8px;padding-bottom:4px;border-bottom:1px solid #d1d5db}h2 b{color:#0a64d6;margin-right:6px}h3{font-size:12px;margin:14px 0 6px}
-.meta{color:#6b7280;font-size:11px;margin-top:4px}.mut{color:#6b7280}.small{font-size:10px}.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin:10px 0}.kpi{border:1px solid #d1d5db;border-radius:6px;padding:8px;break-inside:avoid}
-.kpi span{display:block;font-size:10px;color:#6b7280;text-transform:uppercase;letter-spacing:.04em}.kpi b{display:block;font-size:20px}.kpi em{font-style:normal;font-size:10px;color:#6b7280}.up{color:#1a8f43!important}.down{color:#c9302c!important}
-ul{margin:6px 0;padding-left:18px}li{margin:3px 0}table{width:100%;border-collapse:collapse;margin:4px 0;break-inside:auto}tr{break-inside:avoid}th,td{padding:4px 6px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top}th{font-size:10px;color:#6b7280;text-transform:uppercase;background:#f3f4f6}.r{text-align:right}
-.bar{height:4px;background:#e5e7eb;border-radius:2px;margin-top:3px}.bar i{display:block;height:4px;background:#0a64d6;border-radius:2px}.legend{display:flex;gap:14px;font-size:10px;color:#6b7280}.legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px}
-.cols{display:grid;grid-template-columns:1fr 1fr;gap:18px}.cols>div{break-inside:avoid}.heat td{height:13px;padding:0;border:1px solid #fff;background:#f3f4f6}.heat th{padding:1px 2px;font-size:8px;background:none;border:0}
-section{break-inside:auto}footer{margin-top:22px;border-top:1px solid #d1d5db;padding-top:6px;color:#6b7280;font-size:10px}.pb{break-before:page}
-</style></head><body>
-<header><div class="meta">${rEsc(brand.name || "AI Hub")}</div><h1>Usage report</h1><div class="meta">Period ${rEsc(D.filters.from)} to ${rEsc(D.filters.to)} (UTC) · Generated ${now}${filt.length ? " · Filters: " + filt.join(", ") : " · No filters (all activity)"}</div></header>
-<section><h2><b>1</b>Executive summary</h2>
+  const kpi0 = (l, v, s) => `<div class="kpi"><span>${l}</span><b>${n(v)}</b><em>${rEsc(s)}</em></div>`;
+  const list = (xs) => `<span class="list">${xs.map((x) => `${rEsc(x.name)} <b>${n(x.count)}</b>`).join(" · ")}</span>`;
+  const now = rNow();
+  const head = `<header><div class="meta">${rEsc(brand.name || "AI Hub")}</div><h1>Usage dashboard report</h1><div class="meta">Period ${rEsc(D.filters.from)} to ${rEsc(D.filters.to)} (UTC) · Generated ${now}</div><div class="meta">${filterText.length ? "Filters: " + rEsc(filterText.join(" · ")) : "No filters (all activity)"}</div></header>`;
+  const body = `<section><h2><b>1</b>Executive summary</h2>
 <div class="kpis">${kpi("Tool calls", t.use || 0, pv.use || 0)}${kpi("Active people", D.active_users, D.active_users_prev)}${kpi("Installs", t.install || 0, pv.install || 0)}${kpi("Publishes", t.publish || 0, pv.publish || 0)}${kpi("Errors", t.error || 0, pv.error || 0, true)}</div>
-<h3>Key findings</h3><ul>${F.map((x) => `<li>${rEsc(x)}</li>`).join("")}</ul></section>
-<section><h2><b>2</b>Activity over time</h2>${chart}
-<h3>Totals by event kind</h3>${table(["Event", "This period", "Previous", "Change"], Object.keys(RC).map((k) => `<tr><td>${k}</td><td class="r">${n(t[k])}</td><td class="r">${n(pv[k])}</td><td class="r ${cls(t[k] || 0, pv[k] || 0, k === "error")}">${chg(t[k] || 0, pv[k] || 0)}</td></tr>`))}
+<div class="kpis">${kpi0("Events", total, "all kinds")}${kpi0("Tools", tools.length, "clients in use")}${kpi0("Packages", D.active_packages, "with activity")}${kpi0("Components", comps.length, "skills, MCP, …")}${kpi0("Devices", D.clients, "distinct clients")}</div>
+${rFindings(F)}</section>
+<section><h2><b>2</b>Activity over time</h2>${rLine(days, ks, RC)}
+<h3>Totals by event kind</h3>${rTable(["Event", ">This period", ">Previous", ">Change"], Object.keys(RC).map((k) => `<tr><td>${k}</td><td class="r">${n(t[k])}</td><td class="r">${n(pv[k])}</td><td class="r ${cls(t[k] || 0, pv[k] || 0, k === "error")}">${chg(t[k] || 0, pv[k] || 0)}</td></tr>`))}
 <h3>When people work</h3>${heat}</section>
-<section class="pb"><h2><b>3</b>Breakdown: what is used</h2><div class="cols"><div><h3>Most used packages</h3>${ranking(D.top_packages || [], "Package")}</div><div><h3>Most used components</h3>${ranking(D.top_components || [], "Component")}</div></div>
-<h3>Top rated packages (all time)</h3>${table(["Package", "Reviews", "Average"], (D.top_reviewed || []).slice(0, 8).map((x) => `<tr><td>${rEsc(x.name)}</td><td class="r">${n(x.reviews)}</td><td class="r">${rEsc(x.avg)}</td></tr>`))}</section>
-<section><h2><b>4</b>Breakdown: who uses it</h2><div class="cols"><div><h3>Top developers</h3>${ranking(D.top_developers || [], "Developer", 8)}</div><div><h3>Top people</h3>${ranking(D.top_users || [], "Person", 8)}</div></div>
-<div class="cols"><div><h3>Signed in vs anonymous</h3>${split(D.by_identity || [], "Identity")}</div><div><h3>Devices</h3>${ranking(D.by_host || [], "Device", 8)}</div></div></section>
-<section><h2><b>5</b>Breakdown: how it is used</h2><div class="cols"><div><h3>By type</h3>${split(D.by_type || [], "Type")}</div><div><h3>By tool</h3>${split(D.by_source || [], "Tool")}</div></div>
-<h3>By operating system</h3>${split(D.by_os || [], "OS")}</section>
-<section><h2><b>6</b>Notes</h2><ul class="small"><li>Counts are events received by the hub in the period; "previous" is the preceding period of equal length.</li><li>All times are UTC. Percent changes against a zero baseline are shown as "new".</li><li>Rankings merge one person across accounts when "localize users" is on in Admin settings.</li></ul></section>
-<footer>${rEsc(brand.name || "AI Hub")} · generated from the live dashboard on ${now}</footer></body></html>`;
-}
-function printReport(D, f) {
-  const fr = document.createElement("iframe"); fr.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0"; fr.setAttribute("aria-hidden", "true");
-  fr.onload = () => { try { fr.contentWindow.focus(); fr.contentWindow.print(); } finally { setTimeout(() => fr.remove(), 60000); } };
-  fr.srcdoc = reportHtml(D, f, store.brand || {}); document.body.appendChild(fr);
+<section class="pb"><h2><b>3</b>Tools</h2><p class="mut small">Every tool (client) that sent events: how many people use it and how often it was called.</p>
+${rTable(["#", "Tool", ">Events", ">Calls", ">People", ">Packages", ">Devices", ">Installs", ">Errors", ">Share"], tools.map((x, i) => rRow([[i + 1], rEsc(x.name) + rBar(x.pc), [n(x.count)], [n(x.uses)], [n(x.users)], [n(x.packages)], [n(x.devices)], [n(x.installs)], [n(x.errors)], [(x.pc * 100).toFixed(1) + "%"]])))}</section>
+<section class="pb"><h2><b>4</b>People</h2><p class="mut small">All ${n(users.length)} people in this view, ranked by events. Calls = tool / skill uses.</p>
+${rTable(["#", "Person", ">Events", ">Calls", ">Installs", ">Errors", ">Packages", ">Tools", ">Devices", "First seen", "Last seen", ">Share"], users.map((u, i) => rRow([[i + 1], rEsc(u.name) + (u.signed_in ? "" : ' <span class="mut small">(anonymous)</span>') + rBar(u.pc, "#1a8f43"), [n(u.count)], [n(u.uses)], [n(u.installs)], [n(u.errors)], [n(u.packages)], [n(u.tools)], [n(u.devices)], rTs(u.first), rTs(u.last), [(u.pc * 100).toFixed(1) + "%"]])))}
+<h3>What each person uses</h3>${rTable(["Person", "Tools (events)", "Packages (events)"], users.map((u) => rRow([rEsc(u.name), list(u.tool_list || []), list(u.package_list || [])])))}</section>
+<section class="pb"><h2><b>5</b>Packages</h2>
+${rTable(["#", "Package", ">Events", ">Calls", ">People", ">Tools", ">Installs", ">Updates", ">Errors", "Last used", ">Share"], tp.map((x, i) => rRow([[i + 1], rEsc(x.name) + rBar(x.pc), [n(x.count)], [n(x.uses)], [n(x.users)], [n(x.tools)], [n(x.installs)], [n(x.updates)], [n(x.errors)], rTs(x.last), [(x.pc * 100).toFixed(1) + "%"]])))}</section>
+<section><h2><b>6</b>Components</h2>
+${rTable(["#", "Component", "Package", ">Events", ">Calls", ">People", ">Errors", ">Share"], comps.map((x, i) => rRow([[i + 1], `<span class="mono">${rEsc(x.name)}</span>` + rBar(x.pc, "#1a8f43"), rEsc(x.package), [n(x.count)], [n(x.uses)], [n(x.users)], [n(x.errors)], [(x.pc * 100).toFixed(1) + "%"]])))}</section>
+<section class="pb"><h2><b>7</b>Other breakdowns</h2>
+<h3>Developers (package authors credited with usage)</h3>${rTable(["#", "Developer", ">Events", ">Share"], share(D.top_developers || []).map((x, i) => rRow([[i + 1], rEsc(x.name), [n(x.count)], [(x.pc * 100).toFixed(1) + "%"]])))}
+<h3>Devices</h3>${rTable(["#", "Device", ">Events", ">People", ">Share"], share(D.by_host || []).map((x, i) => rRow([[i + 1], rEsc(x.name), [n(x.count)], [n(x.users)], [(x.pc * 100).toFixed(1) + "%"]])))}
+<div class="cols"><div><h3>Operating system</h3>${split(D.by_os || [], "OS")}</div><div><h3>Signed in vs anonymous</h3>${split(D.by_identity || [], "Identity")}</div></div>
+<h3>Package type</h3>${split(D.by_type || [], "Type")}
+<h3>Top rated packages (all time)</h3>${rTable(["Package", ">Reviews", ">Average"], (D.top_reviewed || []).map((x) => rRow([rEsc(x.name), [n(x.reviews)], [rEsc(x.avg)]])))}</section>
+<section class="pb"><h2><b>8</b>Appendix: every day</h2>${rTable(["Date", ">Calls", ">Installs", ">Updates", ">Uninstalls", ">Errors", ">Publishes", ">Total"], days.map((d) => rRow([d.date, [n(d.use)], [n(d.install)], [n(d.update)], [n(d.uninstall)], [n(d.error)], [n(d.publish)], [n(dayTotal(d))]])))}</section>
+<section><h2><b>9</b>Notes</h2><ul class="small"><li>Counts are events received by the hub in the period; "previous" is the preceding period of equal length.</li><li>All times are UTC. Percent changes against a zero baseline are shown as "new".</li><li>People merge one person across accounts when "localize users" is on in Admin settings; a group filter counts the events of its members.</li><li>Every list is complete for the filters above: nothing is cut to a top N.</li></ul></section>`;
+  return rDoc((brand.name || "AI Hub") + " usage report " + D.filters.from + " to " + D.filters.to, head, body, brand, now);
 }
 
 function Dashboard() {
@@ -1330,37 +1406,56 @@ function Dashboard() {
   if (!can("view_dashboard")) return html`<${Empty} t="No access" d="Your role doesn’t include the usage dashboard. Ask an admin to grant “View the usage dashboard”." />`;
   const D = d.d, t = (D && D.totals) || {}, pv = (D && D.previous) || {}, o = (D && D.options) || {};
   const custom = !!(f.from || f.to), active = DASH_KEYS.filter((k) => f[k]);
-  const sel = (k, label, opts, any) => html`<select class="field" aria-label=${label} value=${f[k]} onChange=${(e) => go({ [k]: e.target.value })}><option value="">${any}</option>${opts.map((x) => html`<option value=${x} key=${x} selected=${x === f[k]}>${x}</option>`)}</select>`;
+  const vals = (k) => (f[k] ? f[k].split(",").filter(Boolean) : []);
+  const gname = (id) => ((o.groups || []).find((g) => String(g.id) === id) || {}).name || "group " + id;
+  const shown = (k) => (k === "group" ? vals(k).map(gname) : vals(k)).join(", ");
+  const filterText = active.map((k) => DASH_LABEL[k] + ": " + shown(k));
+  const mp = (k, label, items) => html`<${MultiPick} key=${k} label=${label} items=${items} picked=${vals(k)} onApply=${(v) => go({ [k]: v })} />`;
+  const plain = (xs) => (xs || []).map((x) => ({ id: x, name: x }));
+  const pkgs = [...new Set([...(pk.d ? pk.d.items.map((p) => p.name) : []), ...((D && D.top_packages) || []).map((p) => p.name)])].sort();
   const exportCsv = () => { const ks = ["install", "use", "update", "uninstall", "error", "publish"]; saveBlob(new Blob([["date," + ks.join(","), ...D.daily.map((x) => [x.date, ...ks.map((k) => x[k] || 0)].join(","))].join("\n")], { type: "text/csv" }), `usage-${D.filters.from}_${D.filters.to}.csv`); };
   const seriesOn = Object.keys(series).filter((k) => series[k]);
+  const pick = (k, v, txt) => html`<a href=${"#" + dashHash({ ...f, page: 1, [k]: v })} title=${"Filter the dashboard to " + v}>${txt || v}</a>`;
+  const list = (xs) => (xs || []).map((x) => x.name + " " + nfull(x.count)).join(" · ");
   return html`<div class="stack"><div class="row"><h1>Dashboard</h1><span class="sp"></span>
       <div class="seg" role="group" aria-label="Period">${[7, 30, 90, 365].map((n) => html`<button key=${n} class=${!custom && f.days === n ? "on" : ""} onClick=${() => go({ days: n, from: "", to: "" })}>${n === 365 ? "1y" : n + "d"}</button>`)}<button class=${custom ? "on" : ""} onClick=${() => setOpen(!open)} aria-expanded=${open}>Custom</button></div>
-      <button class="btn sec sm" onClick=${() => setTick(tick + 1)} title="Reload now">Refresh</button><button class="btn sec sm" onClick=${exportCsv} disabled=${!D}>Export CSV</button><button class="btn sec sm" onClick=${() => printReport(D, f)} disabled=${!D} title="Open the print dialog; choose Save as PDF">Export PDF</button></div>
+      <button class="btn sec sm" onClick=${() => setTick(tick + 1)} title="Reload now">Refresh</button><button class="btn sec sm" onClick=${exportCsv} disabled=${!D}>Export CSV</button><button class="btn sec sm" onClick=${() => printHtml(reportHtml(D, f, store.brand || {}, filterText))} disabled=${!D} title="Full report of this view: open the print dialog and choose Save as PDF">Export PDF</button></div>
     ${(open || custom) && html`<div class="row filters" role="group" aria-label="Date range"><label class="sm mut" for="df">From</label><input id="df" class="field" type="date" value=${f.from || (D && D.filters.from) || ""} max=${D && D.filters.to} onChange=${(e) => go({ from: e.target.value, to: f.to || (D && D.filters.to) || "" })} /><label class="sm mut" for="dt">To</label><input id="dt" class="field" type="date" value=${f.to || (D && D.filters.to) || ""} onChange=${(e) => go({ to: e.target.value, from: f.from || (D && D.filters.from) || "" })} />${custom && html`<button class="btn sec sm" onClick=${() => go({ from: "", to: "" })}>Back to presets</button>`}</div>`}
     <div class="row filters" role="group" aria-label="Filters">
       <form class="row" style="gap:6px" onSubmit=${(e) => { e.preventDefault(); go({ q: qd.trim() }); }}><input class="field" type="search" placeholder="Search package or component" aria-label="Search package or component" value=${qd} onInput=${(e) => setQd(e.target.value)} style="width:15rem" /></form>
-      <select class="field" aria-label="Package" value=${f.package} onChange=${(e) => go({ package: e.target.value })}><option value="">All packages</option>${(pk.d ? pk.d.items : []).map((p) => html`<option value=${p.name} key=${p.name} selected=${p.name === f.package}>${p.name}</option>`)}</select>
-      ${sel("type", "Type", o.types || [], "Any type")}${sel("source", "Tool", o.sources || [], "Any tool")}
-      <select class="field" aria-label="Identity" value=${f.identity} onChange=${(e) => go({ identity: e.target.value })}><option value="">Anyone</option><option value="signed-in" selected=${f.identity === "signed-in"}>Signed-in only</option><option value="anonymous" selected=${f.identity === "anonymous"}>Anonymous only</option></select>
-      ${sel("user", "Person", o.users || [], "Any person")}${sel("host", "Device", o.hosts || [], "Any device")}${sel("os", "OS", o.oses || [], "Any OS")}</div>
+      ${mp("group", "Group", (o.groups || []).map((g) => ({ id: String(g.id), name: g.name, sub: plural(g.members, "member") })))}
+      ${mp("package", "Package", plain(pkgs))}${mp("type", "Type", plain(o.types))}${mp("source", "Tool", plain(o.sources))}
+      ${mp("user", "Person", plain(o.users))}${mp("host", "Device", plain(o.hosts))}${mp("os", "OS", plain(o.oses))}
+      <select class="field" aria-label="Identity" value=${f.identity} onChange=${(e) => go({ identity: e.target.value })}><option value="">Anyone</option><option value="signed-in" selected=${f.identity === "signed-in"}>Signed-in only</option><option value="anonymous" selected=${f.identity === "anonymous"}>Anonymous only</option></select></div>
     <div class="row" role="group" aria-label="Event kinds" style="gap:6px"><span class="sm mut">Events</span><button class=${!f.kind ? "chip on" : "chip"} onClick=${() => go({ kind: "" })} aria-pressed=${!f.kind}>All</button>${DASH_KINDS.map((k) => { const on = f.kind.split(",").includes(k); return html`<button key=${k} class=${on ? "chip on" : "chip"} aria-pressed=${on} onClick=${() => go({ kind: (on ? f.kind.split(",").filter((x) => x && x !== k) : [...f.kind.split(",").filter(Boolean), k]).join(",") })}>${k}</button>`; })}</div>
-    ${active.length > 0 && html`<div class="row" style="gap:8px" aria-label="Active filters">${active.map((k) => html`<button key=${k} class="chip" onClick=${() => go({ [k]: "" })} aria-label=${`Remove ${DASH_LABEL[k]} filter`}>${DASH_LABEL[k]}: <b>${f[k]}</b> ✕</button>`)}<button class="btn sec sm" onClick=${() => go(Object.fromEntries(DASH_KEYS.map((k) => [k, ""])))}>Clear all</button></div>`}
+    ${active.length > 0 && html`<div class="row" style="gap:8px" aria-label="Active filters">${active.map((k) => html`<button key=${k} class="chip" onClick=${() => go({ [k]: "" })} aria-label=${`Remove ${DASH_LABEL[k]} filter`}>${DASH_LABEL[k]}: <b>${shown(k)}</b> ✕</button>`)}<button class="btn sec sm" onClick=${() => go(Object.fromEntries(DASH_KEYS.map((k) => [k, ""])))}>Clear all</button></div>`}
     <div class="seg" role="tablist" style="align-self:flex-start">${[["overview", "Overview"], ["activity", "Activity"]].map(([k, l]) => html`<button key=${k} role="tab" aria-selected=${f.tab === k} class=${f.tab === k ? "on" : ""} onClick=${() => go({ tab: k })}>${l}</button>`)}</div>
     ${d.loading && !D ? html`<${Skels} n=4 />` : d.e ? html`<${Err} e=${d.e} />` : D && f.tab === "overview" && html`<div class="stack">
       <div class="kpis"><${Kpi} label="Tool calls" value=${t.use || 0} prev=${pv.use || 0} /><${Kpi} label="Active people" value=${D.active_users} prev=${D.active_users_prev} />
         <${Kpi} label="Installs" value=${t.install || 0} prev=${pv.install || 0} /><${Kpi} label="Publishes" value=${t.publish || 0} prev=${pv.publish || 0} /><${Kpi} label="Errors" value=${t.error || 0} prev=${pv.error || 0} invert=${true} /></div>
       <div class="card stack"><div class="row"><h3>Activity</h3><span class="sp"></span>
         <div class="row" style="gap:6px">${Object.keys(series).map((k) => html`<button key=${k} class=${"chip" + (series[k] ? " on" : "")} aria-pressed=${series[k]} onClick=${() => setSeries({ ...series, [k]: !series[k] })}><i class="dot" style=${`background:${KC[k]}`}></i>${k}</button>`)}</div></div>
-        <p class="xs mut3">${D.filters.from} to ${D.filters.to} · ${D.active_packages} active packages · ${D.clients} devices · UTC</p>
+        <p class="xs mut3">${D.filters.from} to ${D.filters.to} · ${D.active_packages} active packages · ${(D.by_source || []).length} tools · ${D.clients} devices · UTC</p>
         ${Object.values(t).some((v) => v) && seriesOn.length ? html`<${LineChart} daily=${D.daily} series=${seriesOn} />` : html`<${Empty} t=${seriesOn.length ? "No activity in this view" : "Pick a series"} d=${seriesOn.length ? "Widen the period or clear a filter." : "Turn on at least one series above."} />`}</div>
-      <div class="two"><div class="card stack"><h3>Most used packages</h3><${Bars} items=${D.top_packages} link=${true} /></div>
-        <div class="card stack"><h3>Most used components</h3><${Bars} items=${(D.top_components || []).map((x) => ({ ...x, name: x.name }))} color="var(--green)" /></div></div>
+      <div class="card stack"><div class="row"><h3>Tools</h3><span class="sp"></span><span class="xs mut3">every tool, with how many people use it and how often it was called</span></div>
+        <${RankTable} rows=${D.by_source} label="Tool" name=${(r) => r.name} cell=${(r) => pick("source", r.name)} color="var(--blue)" h=${360}
+          cols=${[{ k: "uses", l: "Calls" }, { k: "users", l: "People" }, { k: "count", l: "Events" }, { k: "packages", l: "Packages" }, { k: "devices", l: "Devices" }, { k: "errors", l: "Errors" }]} /></div>
+      <div class="card stack"><div class="row"><h3>People</h3><span class="sp"></span><span class="xs mut3">everyone in this view · click a name to filter to that person</span></div>
+        <${RankTable} rows=${D.users} label="Person" name=${(r) => r.name} cell=${(r) => html`${pick("user", r.name)}${r.signed_in ? "" : html` <span class="badge">anonymous</span>`}`} sub=${(r) => list(r.tool_list)} color="var(--green)" h=${480}
+          cols=${[{ k: "uses", l: "Calls" }, { k: "count", l: "Events" }, { k: "packages", l: "Packages" }, { k: "tools", l: "Tools" }, { k: "devices", l: "Devices" }, { k: "errors", l: "Errors" }, { k: "last", l: "Last seen", share: false, f: (v) => (v ? ago(v) : "–") }]} /></div>
+      <div class="card stack"><div class="row"><h3>Packages</h3><span class="sp"></span><span class="xs mut3">every package used in this view</span></div>
+        <${RankTable} rows=${D.top_packages} label="Package" name=${(r) => r.name} cell=${(r) => html`<a href=${"#/package/" + r.name}>${r.name}</a>`}
+          cols=${[{ k: "uses", l: "Calls" }, { k: "users", l: "People" }, { k: "count", l: "Events" }, { k: "installs", l: "Installs" }, { k: "tools", l: "Tools" }, { k: "errors", l: "Errors" }]} /></div>
+      <div class="card stack"><div class="row"><h3>Components</h3><span class="sp"></span><span class="xs mut3">skills, MCP servers, agents and other parts, each with its package</span></div>
+        <${RankTable} rows=${D.top_components} label="Component" name=${(r) => r.name} cell=${(r) => html`<span class="mono sm">${r.name}</span>`} sub=${(r) => r.package} color="var(--green)"
+          cols=${[{ k: "uses", l: "Calls" }, { k: "users", l: "People" }, { k: "count", l: "Events" }, { k: "errors", l: "Errors" }]} /></div>
       <div class="card stack"><div class="row"><h3>When people work</h3><span class="sp"></span><span class="xs mut3">weekday by hour, UTC</span></div><${Heatmap} grid=${D.heatmap} /></div>
-      <div class="two"><div class="card stack"><h3>Top developers</h3><${Bars} items=${D.top_developers || []} color="var(--blue)" /></div><div class="card stack"><h3>Top people</h3><${Bars} items=${D.top_users} color="var(--green)" /></div></div>
-      <div class="two"><div class="card stack"><h3>Devices</h3><${Bars} items=${D.by_host || []} color="var(--orange)" /></div><div class="card stack"><h3>By OS</h3><${Donut} items=${D.by_os || []} /></div></div>
+      <div class="two"><div class="card stack"><h3>Developers</h3><${RankTable} rows=${D.top_developers || []} label="Developer" name=${(r) => r.name} h=${360} cols=${[{ k: "count", l: "Events" }]} /></div>
+        <div class="card stack"><h3>Devices</h3><${RankTable} rows=${D.by_host || []} label="Device" name=${(r) => r.name} cell=${(r) => pick("host", r.name)} color="var(--orange)" h=${360} cols=${[{ k: "count", l: "Events" }, { k: "users", l: "People" }]} /></div></div>
+      <div class="two"><div class="card stack"><h3>By OS</h3><${Donut} items=${D.by_os || []} /></div><div class="card stack"><h3>Signed in vs anonymous</h3><${Donut} items=${D.by_identity || []} /></div></div>
       ${(D.by_os_daily && D.by_os_daily.series.length > 0) && html`<div class="card stack"><div class="row"><h3>Activity by OS</h3><span class="sp"></span><span class="xs mut3">all events per day, UTC</span></div><${LineChart} daily=${D.by_os_daily.daily} series=${D.by_os_daily.series} colors=${osColors(D.by_os_daily.series)} /></div>`}
-      <div class="three"><div class="card stack"><h3>By type</h3><${Donut} items=${D.by_type} /></div><div class="card stack"><h3>By tool</h3><${Donut} items=${D.by_source} /></div><div class="card stack"><h3>Signed in vs anonymous</h3><${Donut} items=${D.by_identity || []} /></div></div>
-      <div class="card stack"><div class="row"><h3>Top rated</h3><span class="sp"></span><span class="xs mut3">all time</span></div>${D.top_reviewed.length ? html`<div>${D.top_reviewed.slice(0, 8).map((x) => html`<div class="hb" key=${x.name}><span class="hl"><a href=${"#/package/" + x.name}>${x.name}</a></span><span class="mut sm">${x.reviews} ${x.reviews === 1 ? "review" : "reviews"}</span><b>${x.avg}</b></div>`)}</div>` : html`<p class="mut sm">No reviews yet.</p>`}</div></div>`}
+      <div class="two"><div class="card stack"><h3>By type</h3><${Donut} items=${D.by_type} /></div><div class="card stack"><h3>By tool</h3><${Donut} items=${D.by_source} /></div></div>
+      <div class="card stack"><div class="row"><h3>Top rated</h3><span class="sp"></span><span class="xs mut3">all time</span></div>${D.top_reviewed.length ? html`<div>${D.top_reviewed.map((x) => html`<div class="hb" key=${x.name}><span class="hl"><a href=${"#/package/" + x.name}>${x.name}</a></span><span class="mut sm">${x.reviews} ${x.reviews === 1 ? "review" : "reviews"}</span><b>${x.avg}</b></div>`)}</div>` : html`<p class="mut sm">No reviews yet.</p>`}</div></div>`}
     ${f.tab === "activity" && (log.loading && !log.d ? html`<${Skels} n=2 />` : log.e ? html`<${Err} e=${log.e} /> ` : log.d && html`<div class="card stack"><div class="row"><h3>Activity log</h3><span class="sp"></span><span class="xs mut3">${log.d.total} events</span></div>
       ${log.d.items.length ? html`<div class="tscroll"><table><thead><tr><th>When</th><th>Who</th><th>Event</th><th>Package</th><th>Component</th><th>Tool</th><th>Device</th><th>OS</th></tr></thead><tbody>
         ${log.d.items.map((e, i) => html`<tr key=${i}><td class="mut sm" title=${new Date(e.ts * 1000).toISOString()}>${ago(e.ts)}</td><td>${e.actor}</td><td><span class=${"badge " + ({ use: "blue", install: "green", error: "red", update: "orange" }[e.kind] || "")}>${e.kind}</span></td><td><a href=${"#/package/" + e.package}>${e.package}</a>${e.version ? html` <span class="mut sm">${e.version}</span>` : ""}</td><td class="mono sm">${e.component || ""}</td><td class="sm">${e.source}</td><td class="sm mut">${e.host || ""}</td><td class="sm mut">${e.os || ""}</td></tr>`)}</tbody></table></div>
@@ -1461,8 +1556,59 @@ function GroupPicker({ groups, picked, onApply }) {
         <button type="button" class="btn sm" disabled=${same || draft.size === 0} onClick=${apply}>Apply</button></div></div>`}</div>`;
 }
 
+// usage report: summary + analysis -> over time -> tools -> models -> people (full, with tools per person) -> groups -> sessions + hints -> daily
+function usageReportHtml(D, S, f, scopeText, filterText, brand) {
+  const t = D.totals || {}, days = D.daily || [], n = rN, S0 = S || { sessions: [], hints: [], totals: {} }, st = S0.totals || {};
+  const m$ = (v) => "$" + (+v || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: Math.abs(+v || 0) < 1 ? 4 : 2 });
+  const hit = (r) => ((r.cache_hit || 0) * 100).toFixed(0) + "%", per = (r) => (r.requests ? m$(r.cost / r.requests) : "–");
+  const who = (r) => (r.display_name && r.display_name !== r.username ? `${r.display_name} (${r.username})` : r.username);
+  const byCost = (xs) => [...(xs || [])].sort((a, b) => (b.cost || 0) - (a.cost || 0) || (b.tokens || 0) - (a.tokens || 0));
+  const tools = byCost(D.by_tool), models = byCost(D.by_model), people = byCost(D.by_user), groups = byCost(D.by_group), ut = D.by_user_tool || [];
+  const sess = S0.sessions || [], sessBy = (k) => sess.reduce((m, s) => ((m[s[k]] = (m[s[k]] || 0) + 1), m), {});
+  const sessUser = sessBy("username"), sessTool = sessBy("tool");
+  const toolPeople = ut.reduce((m, r) => ((m[r.tool] = (m[r.tool] || new Set()).add(r.username)), m), {});
+  const active = days.filter((d) => d.requests), half = Math.floor(days.length / 2);
+  const sumK = (xs, k) => xs.reduce((a, b) => a + (+b[k] || 0), 0);
+  const F = [];
+  F.push(`Estimated cost ${m$(t.cost)} for ${n(t.requests)} requests and ${n(t.tokens)} tokens over ${days.length} days (${active.length} with usage)${active.length ? `: ${m$(t.cost / active.length)} per active day` : ""}${t.requests ? `, ${m$(t.cost / t.requests)} and ${n(Math.round(t.tokens / t.requests))} tokens per request` : ""}.`);
+  if (half >= 2) { const a = sumK(days.slice(0, half), "cost"), b = sumK(days.slice(half), "cost"); if (a || b) F.push(`Spend is ${!a ? "new in the second half" : b > a * 1.1 ? "rising" : b < a * 0.9 ? "falling" : "steady"}: ${m$(b)} in the second half of the period vs ${m$(a)} in the first${a ? ` (${b >= a ? "+" : "−"}${Math.abs(Math.round((b - a) / a * 100))}%)` : ""}.`); }
+  const peak = days.reduce((a, d) => ((+d.cost || 0) > (a.cost || 0) ? d : a), {}); if (peak.date) F.push(`Most expensive day: ${peak.date} with ${m$(peak.cost)} (${n(peak.requests)} requests).`);
+  if (t.tokens) F.push(`Token mix: input ${rPc(t.inp, t.tokens)}, output ${rPc(t.outp, t.tokens)}, cache write ${rPc(t.cache_write, t.tokens)}, cache read ${rPc(t.cache_read, t.tokens)}. Cache rate ${hit(t)}: ${t.cache_hit >= 0.7 ? "healthy, most input is served from the cache" : t.cache_hit >= 0.5 ? "moderate, some sessions rebuild their cache" : "low, sessions often rebuild the prompt cache (see the hints below)"}.`);
+  if (tools.length) F.push(`${n(tools.length)} ${tools.length === 1 ? "tool" : "tools"} in use. ${tools.map((x) => `${x.tool}: ${m$(x.cost)} (${rPc(x.cost, t.cost)} of cost), ${n(x.requests)} requests${toolPeople[x.tool] ? `, ${n(toolPeople[x.tool].size)} ${toolPeople[x.tool].size === 1 ? "person" : "people"}` : ""}`).join("; ")}.`);
+  if (models.length) { const prem = models.filter((m) => /opus/i.test(m.model)), pc = sumK(prem, "cost"); F.push(`${n(models.length)} models; the costliest is ${models[0].model} (${rPc(models[0].cost, t.cost)} of cost, ${n(models[0].requests)} requests).${prem.length ? ` Opus-class models account for ${rPc(pc, t.cost)} of cost.` : ""}`); }
+  if (f.scope === "groups" && people.length) { const top3 = sumK(people.slice(0, 3), "cost"), costs = people.map((p) => p.cost || 0).sort((a, b) => a - b);
+    F.push(`${n(people.length)} people with usage${D.members ? ` of ${n(D.members.length)} members` : ""}. ${who(people[0])} spent the most (${m$(people[0].cost)}, ${rPc(people[0].cost, t.cost)}); the top ${Math.min(3, people.length)} account for ${rPc(top3, t.cost)}. Average ${m$(t.cost / people.length)} per person, median ${m$(costs[costs.length >> 1])}.`); }
+  if (st.sessions) F.push(`${n(st.sessions)} sessions, ${m$((st.cost || 0) / st.sessions)} each on average, ${st.avg_requests} requests per session; ${n(st.big_sessions || 0)} went over 150k tokens of context (median peak ${n(st.median_peak || 0)}), ${n(st.cold || 0)} cache rebuilds after idle gaps.`);
+  if ((S0.hints || []).length) F.push(`${S0.hints.length} usage ${S0.hints.length === 1 ? "hint applies" : "hints apply"}, touching ${m$(sumK(S0.hints, "amount"))} of cost: ${S0.hints.map((h) => h.title.toLowerCase()).join(", ")}.`);
+  if (t.unpriced) F.push(`${n(t.unpriced)} requests use a model with no known price and are not in the cost.`);
+  const kpi = (l, v, s) => `<div class="kpi"><span>${l}</span><b>${v}</b><em>${rEsc(s)}</em></div>`;
+  const tokCells = (r) => [[n(r.requests)], [n(r.inp)], [n(r.outp)], [n(r.cache_write)], [n(r.cache_read)], [n(r.tokens)], [hit(r)], [m$(r.cost)], [rPc(r.cost, t.cost)], [per(r)]];
+  const tokHead = [">Requests", ">Input", ">Output", ">Cache write", ">Cache read", ">Tokens", ">Cache hit", ">Cost", ">Share", ">Per request"];
+  const now = rNow(), trunc = S0.truncated ? ` (the ${n(sess.length)} costliest of ${n(st.sessions)})` : "";
+  const head = `<header><div class="meta">${rEsc(brand.name || "AI Hub")}</div><h1>Token usage report</h1><div class="meta">${rEsc(scopeText)} · Period ${rEsc(D.filters.from)} to ${rEsc(D.filters.to)} (UTC days) · Generated ${now}</div><div class="meta">${filterText.length ? "Filters: " + rEsc(filterText.join(" · ")) : "No filters"} · cost is an estimate from list prices</div></header>`;
+  const body = `<section><h2><b>1</b>Summary and analysis</h2>
+<div class="kpis">${kpi("Est. cost", m$(t.cost), "list-price estimate")}${kpi("Tokens", n(t.tokens), "input + output + cache")}${kpi("Requests", n(t.requests), "model calls")}${kpi("Sessions", n(st.sessions || 0), "in this view")}${f.scope === "groups" ? kpi("People", n(D.people || 0), "with usage") : kpi("Per request", per(t), "average")}</div>
+<div class="kpis">${kpi("Input", n(t.inp), rPc(t.inp, t.tokens) + " of tokens")}${kpi("Output", n(t.outp), rPc(t.outp, t.tokens) + " of tokens")}${kpi("Cache write", n(t.cache_write), rPc(t.cache_write, t.tokens) + " of tokens")}${kpi("Cache read", n(t.cache_read), rPc(t.cache_read, t.tokens) + " of tokens")}${kpi("Cache rate", hit(t), "cache read ÷ all input")}</div>
+${rFindings(F)}</section>
+<section><h2><b>2</b>Over time</h2><h3>Estimated cost per day</h3>${rLine(days, ["cost"], { cost: "#c26a00" }, (v) => "$" + (v >= 10 ? Math.round(v) : v.toFixed(2)), { cost: "Est. cost" })}
+<h3>Tokens per day</h3>${rLine(days, ["inp", "outp", "cache_write", "cache_read"], { inp: "#0a64d6", outp: "#c9302c", cache_write: "#c26a00", cache_read: "#1a8f43" }, (v) => fmt(v), { inp: "Input", outp: "Output", cache_write: "Cache write", cache_read: "Cache read" })}</section>
+<section class="pb"><h2><b>3</b>Tools analysis</h2>${rTable(["Tool", ...tokHead, ">People", ">Sessions"], tools.map((x) => rRow([rEsc(x.tool) + rBar(t.cost ? x.cost / t.cost : 0, "#c26a00"), ...tokCells(x), [toolPeople[x.tool] ? n(toolPeople[x.tool].size) : "–"], [n(sessTool[x.tool] || 0)]])), "tight")}
+<h3>Models</h3>${rTable(["Tool", "Model", ...tokHead], models.map((x) => rRow([rEsc(x.tool), `<span class="mono">${rEsc(x.model)}</span>`, ...tokCells(x)])), "tight")}</section>
+<section class="pb"><h2><b>4</b>People</h2><p class="mut small">${f.scope === "groups" ? `Everyone with usage in the chosen groups and filters (${n(people.length)}), each person once, ranked by cost.` : "Your own usage on all your devices."}</p>
+${rTable(["#", "Person", ...tokHead, ">Sessions"], people.map((x, i) => rRow([[i + 1], rEsc(who(x)) + rBar(t.cost ? x.cost / t.cost : 0, "#1a8f43"), ...tokCells(x), [n(sessUser[x.username] || 0)]])), "tight")}
+<h3>Tools per person</h3>${rTable(["Person", "Tool", ">Requests", ">Tokens", ">Cache hit", ">Cost", ">Share of person"], people.flatMap((p) => byCost(ut.filter((r) => r.username === p.username)).map((r, i) => rRow([i ? "" : rEsc(who(p)), rEsc(r.tool), [n(r.requests)], [n(r.tokens)], [hit(r)], [m$(r.cost)], [rPc(r.cost, p.cost)]]))), "tight")}
+${groups.length ? `<h3>Groups</h3><p class="mut small">A person in two groups counts in both rows, once in the totals.</p>${rTable(["Group", ">Members", ">Requests", ">Tokens", ">Cache hit", ">Cost", ">Share", ">Per request"], groups.map((g) => rRow([rEsc(g.name), [n(g.members)], [n(g.requests)], [n(g.tokens)], [hit(g)], [m$(g.cost)], [rPc(g.cost, t.cost)], [per(g)]])), "tight")}` : ""}</section>
+<section class="pb"><h2><b>5</b>Sessions and hints</h2>
+<div class="kpis">${kpi("Sessions", n(st.sessions || 0), "in this view")}${kpi("Peak context", n(st.peak || 0), "median " + n(st.median_peak || 0))}${kpi("Over 150k context", n(st.big_sessions || 0), "sessions to compact")}${kpi("Avg requests", String(st.avg_requests || 0), "per session")}${kpi("Cold rebuilds", n(st.cold || 0), "after idle gaps")}</div>
+<h3>Usage hints</h3>${(S0.hints || []).length ? S0.hints.map((h) => `<div class="hint ${h.level === "warn" ? "" : "info"}"><b>${rEsc(h.title)}</b> <span class="mut small">· ${n(h.count)} ${h.count === 1 ? "session" : "sessions"}${h.amount ? " · " + m$(h.amount) + " affected" : ""}</span><div>${rEsc(h.detail)}</div>${(h.sessions || []).length ? `<div class="mono mut">${h.sessions.map(rEsc).join(" ")}</div>` : ""}</div>`).join("") : `<p class="mut">No hints: nothing stands out in this view.</p>`}
+<h3>Every session${trunc}</h3>${rTable(["Session", "Day", ...(f.scope === "groups" ? ["Person"] : []), "Tool", "Model", ">Requests", ">Peak context", ">Cache hit", ">Length", ">Cost", "Flags"], sess.map((r) => rRow([`<span class="mono">${rEsc(r.id)}</span>`, r.day, ...(f.scope === "groups" ? [rEsc(who(r))] : []), rEsc(r.tool), `<span class="mono">${rEsc(r.model)}</span>`, [n(r.requests)], [n(r.peak)], [hit(r)], [dur(r.minutes)], [m$(r.cost)], [r.big ? `<span class="flag">big ${r.big}</span>` : "", r.cold ? `<span class="flag">cold ${r.cold}</span>` : "", r.compact ? `<span class="flag">compact</span>` : ""].join("")])), "tight")}</section>
+<section class="pb"><h2><b>6</b>Appendix: every day</h2>${rTable(["Date", ">Requests", ">Input", ">Output", ">Cache write", ">Cache read", ">Tokens", ">Cache hit", ">Cost"], days.map((d) => rRow([d.date, [n(d.requests)], [n(d.inp)], [n(d.outp)], [n(d.cache_write)], [n(d.cache_read)], [n(d.tokens)], [hit(d)], [m$(d.cost)]])), "tight")}</section>
+<section><h2><b>7</b>Notes</h2><ul class="small"><li>Usage is uploaded by the CLI after each answer turn (or by “aihub usage-sync”); days are UTC.</li><li>Cost is an estimate from list prices; requests on a model with no known price are counted but not priced.</li><li>Cache rate = cache read ÷ (input + cache write + cache read). Sessions carry no titles or folders: a session is its short id.</li><li>Every table is complete for the filters above${S0.truncated ? `, except the session list, which holds the ${n(sess.length)} costliest sessions (totals and hints use all ${n(st.sessions)})` : ""}.</li></ul></section>`;
+  return rDoc((brand.name || "AI Hub") + " token usage " + D.filters.from + " to " + D.filters.to, head, body, brand, now);
+}
+
 function UsageHub() {
-  const { me } = useStore(); const f = usageParams(); const [tick, setTick] = useState(0); const [open, setOpen] = useState(false); const [nd, setNd] = useState(String(f.days));
+  const { me } = useStore(); const f = usageParams(); const [tick, setTick] = useState(0); const [open, setOpen] = useState(false); const [nd, setNd] = useState(String(f.days)); const [pdf, setPdf] = useState(false);
   const go = (patch) => nav(usageHash({ ...f, ...patch }));
   useEffect(() => setNd(String(f.days)), [f.days]);
   useEffect(() => { const t = setInterval(() => setTick((x) => x + 1), 60000); return () => clearInterval(t); }, []);
@@ -1483,6 +1629,15 @@ function UsageHub() {
   const toggle = (id) => { const s = String(id); go({ group: (picked.includes(s) ? picked.filter((x) => x !== s) : [...picked, s]).join(",") }); };
   const sel = (k, label, opts, any) => html`<select class="field" aria-label=${label} value=${f[k]} onChange=${(e) => go({ [k]: e.target.value })}><option value="">${any}</option>${opts.map((x) => html`<option value=${x} key=${x} selected=${x === f[k]}>${x}</option>`)}</select>`;
   const who = (r) => r.display_name && r.display_name !== r.username ? r.display_name : r.username;
+  const exportPdf = async () => {                         // the report also lists every session: fetched now, under the same scope and filters
+    setPdf(true);
+    try {
+      const S = await api("/usage/sessions?" + qs + "&limit=5000");
+      const gn = groups.filter((g) => !picked.length || picked.includes(String(g.id))).map((g) => g.name);
+      const scopeText = f.scope === "groups" ? (picked.length ? "Groups: " : "All my groups: ") + gn.join(", ") : "My usage (" + ((me && me.username) || "me") + ")";
+      printHtml(usageReportHtml(D, S, f, scopeText, USAGE_KEYS.slice(2).filter((k) => f[k]).map((k) => ({ tool: "Tool", model: "Model", user: "Person" })[k] + ": " + f[k]), store.brand || {}));
+    } catch (e) { toast(e.message, 1); } finally { setPdf(false); }
+  };
   const exportCsv = () => saveBlob(new Blob([["date,requests,input,output,cache_write,cache_read,cost", ...D.daily.map((x) => [x.date, x.requests, x.inp, x.outp, x.cache_write, x.cache_read, x.cost].join(","))].join("\n")], { type: "text/csv" }), `token-usage-${D.filters.from}_${D.filters.to}.csv`);
   const active = USAGE_KEYS.slice(2).filter((k) => f[k]);
   const days = D && D.daily ? D.daily : [], last = days[days.length - 1], td = last && D.filters.to === utcDay() && last.date === D.filters.to ? last : null;
@@ -1495,7 +1650,7 @@ function UsageHub() {
     <div class="row"><div class="seg" role="group" aria-label="Period"><button class=${f.range === "today" ? "on" : ""} onClick=${() => go({ range: "today", from: "", to: "" })}>Today</button><button class=${f.range === "month" ? "on" : ""} onClick=${() => go({ range: "month", from: "", to: "" })}>This month</button>${[7, 30, 90, 365].map((n) => html`<button key=${n} class=${preset && f.days === n ? "on" : ""} onClick=${() => go({ days: n, range: "", from: "", to: "" })}>${n === 365 ? "1y" : n + "d"}</button>`)}<button class=${!f.range && !preset ? "on" : ""} onClick=${() => setOpen(!open)} aria-expanded=${open}>Custom</button></div>
       ${!f.range && (open || !preset) && html`<form class="row" style="gap:6px" onSubmit=${(e) => { e.preventDefault(); const n = parseInt(nd, 10); if (n >= 1 && n <= 366) go({ days: n, range: "", from: "", to: "" }); }}><label class="sm mut" for="ud">Last</label><input id="ud" class="field" type="number" min="1" max="366" value=${nd} onInput=${(e) => setNd(e.target.value)} style="width:5.5rem" /><span class="sm mut">days</span><button class="btn sec sm" type="submit">Apply</button>
         <label class="sm mut" for="uf">or from</label><input id="uf" class="field" type="date" value=${f.from || (D && D.filters.from) || ""} max=${D && D.filters.to} onChange=${(e) => go({ from: e.target.value, range: "", to: f.to || (D && D.filters.to) || "" })} /><label class="sm mut" for="ut">to</label><input id="ut" class="field" type="date" value=${f.to || (D && D.filters.to) || ""} onChange=${(e) => go({ to: e.target.value, range: "", from: f.from || (D && D.filters.from) || "" })} /></form>`}
-      <span class="sp"></span><button class="btn sec sm" onClick=${() => setTick(tick + 1)}>Refresh</button><button class="btn sec sm" onClick=${exportCsv} disabled=${!D || !D.daily}>Export CSV</button></div>
+      <span class="sp"></span><button class="btn sec sm" onClick=${() => setTick(tick + 1)}>Refresh</button><button class="btn sec sm" onClick=${exportCsv} disabled=${!D || !D.daily}>Export CSV</button><button class="btn sec sm" onClick=${exportPdf} disabled=${!D || !D.daily || pdf} title="Full report of this view (summary, analysis, tools, models, every person and session): open the print dialog and choose Save as PDF">${pdf ? "Preparing…" : "Export PDF"}</button></div>
     ${f.scope === "groups" && groups.length > 0 && html`<${GroupPicker} groups=${groups} picked=${picked} onApply=${(g) => go({ group: g })} />`}
     <div class="row filters" role="group" aria-label="Filters">${sel("tool", "Tool", o.tools || [], "Any tool")}${sel("model", "Model", o.models || [], "Any model")}${f.scope === "groups" && sel("user", "Person", ((D && D.members) || []).map((m) => m.username), "Anyone")}</div>
     ${active.length > 0 && html`<div class="row" style="gap:8px" aria-label="Active filters">${active.map((k) => html`<button key=${k} class="chip" onClick=${() => go({ [k]: "" })}>${k}: <b>${f[k]}</b> ✕</button>`)}</div>`}

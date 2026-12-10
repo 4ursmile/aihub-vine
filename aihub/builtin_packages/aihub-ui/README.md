@@ -18,6 +18,7 @@ aihub run aihub-ui          # background service; the address (with this session
 - **Canvas**: a file tree of the working folder, live; Preview (Markdown files render like a chat answer: tables, code, charts, relative images), **Edit** (Ctrl/Cmd+S saves) and **Diff** (since your last message, or since the last git commit) tabs, and a split mode that shows the preview beside the editor or diff; `.html` files get a sandboxed live preview; Jupyter `.ipynb` notebooks open as cells you edit in place (add, move, retype, delete, clear outputs; Save writes the notebook, there is no kernel); `.drawio` files are drawn by draw.io's own viewer (loaded from www.draw.io, or from `ui/static/vendor/lazy/drawio/viewer-static.min.js` when you put it there for offline use), and by the built-in renderer when it cannot load; **VS Code** and **Open folder** (Finder / Explorer) buttons open the working folder or the selected file; `html`, `svg` and `openui` code blocks render under Elements. Components are [OpenUI](https://openui.com) (`@openuidev/react-lang` + `react-ui`), taught to Claude through the chat's frozen system prompt.
 - **Packages**: installed list, find, install (options default on, then a settings form for keys), update, enable/disable, uninstall.
 - **Services**, **MCP servers**, **Knowledge** (soul and notes = memory), **Works**: node graphs that start on a cron schedule, a webhook, a click or a package's own event source, with regex filters, Claude tasks (choose model / effort / mode) and package nodes. Mail: **Send email (SMTP)** (any server, any system; send, draft into the account's IMAP Drafts folder, or a `.eml` file) next to the Outlook package node (`aihub-nodes-outlook`, Windows; send, draft, display). **Saved nodes** (Works > Saved nodes): set a node up once, logins included (encrypted), then add it to any work from Add node > Saved nodes; empty fields follow it, typed ones change that work only. Data: **SQL database** (SQLAlchemy: PostgreSQL, SQL Server, Oracle, Trino, MySQL, SQLite, DuckDB; native, pandas or polars; writes tables), **Trino SQL** and **Spark job** nodes; node code reads the logins and S3 buckets it is granted through `aihub_vault`, databases through `aihub_data`. Code nodes have an **Environment** box (their Python, what is missing, one-click install or the one command), **Magic ask** (describe it, a model fills in the fields and code; Apply to keep) and a colour code editor that expands full screen to **Run** the node and preview its result. Headless runs: see "Works without the UI" below. Guide: `docs/ui-nodes.md`.
+- **Mini apps** (`#/apps`): small web apps that run inside AI Suite with your files, works, Data Studio and the model. Build one with a chat (**Build with chat**), start from the Excel importer **Starter**, pin it to the sidebar, find it with ⌘K, and **Share** it on the hub; others install it from **Browse hub** in one click and get **Update** when you publish again. See [Mini apps](#mini-apps).
 - **Settings** also holds the Vault (git logins), the hub sign-in (highlighted while you are signed out) and the context window.
 - Same state as the terminal: it calls `aihub --json ...`, so login, vault and packages are shared.
 
@@ -75,6 +76,31 @@ The chat's system prompt (soul, note index, OpenUI rules) is built once and froz
 **Claude sign-in**: if `settings.json` has an `apiKeyHelper` that needs an OAuth sign-in, chats and Claude nodes check it first and offer Sign in. The key it prints is never stored or shown.
 
 Every library ships in `ui/static/vendor/` (the lazy ones in `vendor/lazy/`, built by `python ui/tools/vendor_libs.py`), so the page works offline and loads nothing from a CDN. Map tiles still come from OpenStreetMap. HTML pages Claude writes in a chat may still use jsDelivr.
+
+## Mini apps
+
+A mini app is a folder with `index.html` and `miniapp.json` (title, description, icon, version, tags, `permissions`, `works`), plus any
+assets. No build step and no CDN. It runs in a sandboxed frame under a signed `/m/<id>/<sig>/` path: no cookie, no `/api`, no network.
+The page loads `aihub-app.js` (`window.aihub`, served by the UI). That script is a postMessage bridge: the host page forwards each call to
+`/api/apps/call`, which checks it against the app's permissions:
+
+| Permission | Calls |
+| --- | --- |
+| (always) | `aihub.storage.get/set/remove/all`: JSON per app and person, 2 MB |
+| `files` | `aihub.files.pick/save/list/text/bytes/table/download/remove`; `table` reads .xlsx / .csv / .tsv as columns + rows |
+| `works` | `aihub.works.list/run/status/wait/stop`: only the works the app names; `run(key, {files: {input: name}})` puts a file's path into a work input |
+| `data` | `aihub.data.connections/query`: read-only SQL on Data Studio connections |
+| `ai` | `aihub.ai.ask(prompt)`: one answer from the model, no tools |
+
+Making one: a chat reads the guide (`~/.aihub/ui/guides/miniapps.md`, linked from every chat's system prompt) and runs
+`appcli.py new DIR`, then `appcli.py save DIR [--id ID]`. You can do the same from a terminal (the Developer guide tab shows the command).
+On disk: `~/.aihub/ui/miniapps/<id>/` = `meta.json`, `app/` (the bundle) and `data/` (storage and files). An update replaces `app/` and keeps `data/`.
+
+Sharing: **Share** publishes a Space of kind `html` tagged `miniapp`. It holds the bundle, a copy of each linked work (`works/<key>.work.json`,
+with secrets and credential links stripped) and the bridge, so a hub preview loads. **Browse hub** lists those Spaces
+(`aihub space list --tag miniapp`). **Install** pulls one, imports its works (disabled, same as importing a workflow) and records the source
+revision. Publishing again under the same name makes a new revision, and people who installed it see **Update**. Removing an app removes the
+works it installed; works you linked yourself stay.
 
 ## Data Studio
 

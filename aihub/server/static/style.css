@@ -1153,3 +1153,10 @@ a.mn.space{background:color-mix(in srgb,var(--fg) 8%,transparent);color:var(--fg
 @media(max-width:900px){.ps-work.has-pub{grid-template-columns:minmax(0,1fr)}.ps-pub{position:static}.ps-filt{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:640px){.ps-mh{grid-template-columns:auto minmax(0,1fr) auto;row-gap:2px}.ps-mp{grid-column:1/-1}.ps-ms .badge{display:none}.ps-md{padding-left:16px}.ps-row{grid-template-columns:40px minmax(0,1fr) 60px}.ps-row .sp-rt2{display:none}}
 .ps-page .sp-tools .seg{max-width:100%;overflow-x:auto;scrollbar-width:none}.ps-page .sp-tools .seg button{white-space:nowrap}
+/* dashboard: multi-select filter dropdowns (reuse the group picker rows) and full, scrollable ranking tables */
+.mp{position:relative}.mp .gp-open{max-width:16rem}.mp .gp-open b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:9rem}.mp-on{border-color:var(--blue)}
+.mp .gp-panel{position:absolute;z-index:40;top:calc(100% + 6px);left:0;width:min(420px,calc(100vw - 32px));box-shadow:0 12px 32px rgba(0,0,0,.18)}
+@media(max-width:640px){.mp .gp-panel{position:fixed;left:16px;right:16px;top:auto;bottom:16px;width:auto;max-height:75vh;overflow:auto}}
+.rt{overflow:auto;overscroll-behavior:contain;border:1px solid var(--sep);border-radius:10px}.rt table{margin:0}
+.rt thead th{position:sticky;top:0;z-index:1;background:var(--surface);box-shadow:inset 0 -1px 0 var(--sep)}
+.rt td .xs.rt-sub{white-space:normal;overflow-wrap:anywhere;max-width:34rem}.rt-find{width:min(16rem,100%);min-height:34px;font-size:14px}

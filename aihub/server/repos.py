@@ -1347,9 +1347,10 @@ class Repos(SpaceRepos, PubSubRepos):
         daily = rows("d.day AS date", "", w, wa, "GROUP BY d.day ORDER BY d.day")
         by_model = rows("d.tool AS tool, d.model AS model", "", w, wa, "GROUP BY d.tool, d.model")
         by_user = rows("u.username AS username, u.display_name AS display_name", "JOIN users u ON u.id=d.user_id", w, wa, "GROUP BY u.id, u.username, u.display_name")
+        by_user_tool = rows("u.username AS username, d.tool AS tool", "JOIN users u ON u.id=d.user_id", w, wa, "GROUP BY u.id, u.username, d.tool")
         # totals, by_tool and the people count come from rows already read: no extra statements
         out = {"totals": fix(self._usage_sum(daily)), "daily": daily, "by_model": by_model, "by_user": by_user, "people": len(by_user),
-               "by_tool": [fix(x) for x in self._usage_regroup(by_model, "tool")]}
+               "by_tool": [fix(x) for x in self._usage_regroup(by_model, "tool")], "by_user_tool": by_user_tool}
         if group_ids is not None:
             ph = ",".join("?" * len(group_ids))
             gw, ga = "d.day>=? AND d.day<=? AND g.id IN (%s)%s" % (ph, extra), [since_day, until_day] + list(group_ids) + ea
@@ -1570,49 +1571,74 @@ class Repos(SpaceRepos, PubSubRepos):
         until = datetime.datetime(end.year, end.month, end.day, tzinfo=utc).timestamp() + 86400
         return (end - start).days + 1, start, since, until
 
+    @staticmethod
+    def _csv(v, cap=200):
+        """'a,b , c' -> ['a', 'b', 'c'] (blank parts dropped, at most `cap`): every dashboard filter takes one value or several."""
+        return [x.strip() for x in str(v or "").split(",") if x.strip()][:cap]
+
+    @staticmethod
+    def _in(col, vals):
+        """-> (' AND col=?' or ' AND col IN (?,..)', args); ('', []) when there is nothing to filter on."""
+        if not vals:
+            return "", []
+        return (" AND %s=?" % col, list(vals)) if len(vals) == 1 else (" AND %s IN (%s)" % (col, ",".join("?" * len(vals))), list(vals))
+
     def _dash_filter(self, viewer, type=None, package=None, user=None, source=None, kind=None,
-                     identity=None, host=None, q=None, os=None, with_cli=False):
-        """-> (sql, args) appended to `... WHERE e.ts>=? ...`. Only events of packages the viewer may see."""
+                     identity=None, host=None, q=None, os=None, with_cli=False, group=None):
+        """-> (sql, args) appended to `... WHERE e.ts>=? ...`. Only events of packages the viewer may see. package / type / user / source /
+        host / os / group take one value or a comma list (any of them); `group` = group ids: events of the groups' members (by account, and,
+        with localize_users on, also their anonymous runs under the same name)."""
+        types = self._csv(type)
         vsql, va = self.visible_sql(viewer, "vp")
-        pf = " AND e.package IN (SELECT vp.name FROM packages vp WHERE %s%s)" % (vsql, " AND vp.type=?" if type else "")
-        pa = list(va) + ([type] if type else [])
-        if not type and self._unindexed_ok():                # publishes of packages the index import has not created yet still count
+        tw, ta = self._in("vp.type", types)
+        pf = " AND e.package IN (SELECT vp.name FROM packages vp WHERE %s%s)" % (vsql, tw)
+        pa = list(va) + ta
+        if not types and self._unindexed_ok():               # publishes of packages the index import has not created yet still count
             pf = " AND (e.package IN (" + pf[len(" AND e.package IN ("):] + " OR (e.kind='publish' AND e.package NOT IN (SELECT np.name FROM packages np)))"
-        if with_cli and not type:                           # the CLI's own install/uninstall events: listed in the event log only, never counted
+        if with_cli and not types:                          # the CLI's own install/uninstall events: listed in the event log only, never counted
             pf = " AND (e.package='aihub-cli' OR" + pf[4:] + ")"
-        if package:
-            pf += " AND e.package=?"; pa.append(package)
-        if user:
-            pf += " AND " + self.actor_sql() + "=?"; pa.append(user)
-        if source:
-            pf += " AND COALESCE(e.source,'cli')=?"; pa.append(source)
+        for col, v in (("e.package", package), (self.actor_sql(), user), ("COALESCE(e.source,'cli')", source), ("e.host", host), ("e.os", os)):
+            w, a = self._in(col, self._csv(v))
+            pf += w; pa += a
         kinds = [k for k in (kind or "").split(",") if k]       # one kind or several joined with commas (combined)
         if kinds:
             pf += " AND e.kind IN (%s)" % ",".join("?" * len(kinds)); pa += kinds
+        gids = [int(x) for x in self._csv(group) if x.isdigit()]
+        if group and not gids:
+            raise ValueError("group must be a comma list of group ids")
+        if gids:
+            ph = ",".join("?" * len(gids))
+            members = "SELECT %s FROM users gu JOIN group_members gm ON gm.user_id=gu.id WHERE gm.group_id IN (%s)"
+            if self.localize():
+                pf += " AND " + self.actor_sql() + " IN (" + members % ("lower(gu.username)", ph) + ")"
+            else:
+                pf += " AND e.username IN (" + members % ("gu.username", ph) + ")"
+            pa += gids
         if identity == "anonymous":
             pf += " AND e.username IS NULL"
         elif identity == "signed-in":
             pf += " AND e.username IS NOT NULL"
-        if host:
-            pf += " AND e.host=?"; pa.append(host)
-        if os:
-            pf += " AND e.os=?"; pa.append(os)
         if q:
             pf += " AND (e.package LIKE ? ESCAPE '\\' OR e.component LIKE ? ESCAPE '\\')"
             pa += [self._like(q)] * 2
         return pf, pa
 
+    DASH_ROWS = 5000                     # "full list" cap per ranking: far above any real hub, keeps one answer bounded
+
     def dashboard(self, days=30, package=None, viewer=None, type=None, user=None, source=None, kind=None,
-                  identity=None, host=None, q=None, date_from=None, date_to=None, os=None):
-        """Aggregated usage for the dashboard. All times UTC; one daily bucket per day of the window."""
+                  identity=None, host=None, q=None, date_from=None, date_to=None, os=None, group=None):
+        """Aggregated usage for the dashboard. All times UTC; one daily bucket per day of the window. Rankings are full lists
+        (up to DASH_ROWS): `users` = every person with calls / packages / tools / devices, `by_source` = every tool with its people."""
         import datetime
         days, start_day, since, until = self._window(days, date_from, date_to)
         now = until - 1
         prev = since - days * 86400
         c = self.db.conn()
-        pf, pa = self._dash_filter(viewer, type, package, user, source, kind, identity, host, q, os)
+        pf, pa = self._dash_filter(viewer, type, package, user, source, kind, identity, host, q, os, group=group)
         pf += " AND e.ts<?"; pa.append(until)
         actor = self.actor_sql()
+        lim = " LIMIT %d" % self.DASH_ROWS
+        cnt = lambda k: "SUM(CASE WHEN e.kind='%s' THEN 1 ELSE 0 END)" % k
 
         def kinds(a, b):
             return {r[0]: r[1] for r in c.execute(
@@ -1643,12 +1669,27 @@ class Repos(SpaceRepos, PubSubRepos):
         scope = " e.package IN (SELECT vp.name FROM packages vp WHERE %s) AND e.ts>=?" % vs2
         options = {
             "users": [r[0] for r in c.execute("SELECT DISTINCT " + self.actor_sql() + " n FROM events e WHERE"
-                                              + scope + " ORDER BY n LIMIT 200", va2 + [since])],
+                                              + scope + " ORDER BY n LIMIT 2000", va2 + [since])],
             "sources": [r[0] for r in c.execute("SELECT DISTINCT COALESCE(e.source,'cli') n FROM events e WHERE" + scope + " ORDER BY n", va2 + [since])],
             "types": [r[0] for r in c.execute("SELECT DISTINCT p.type FROM packages p WHERE " + vs2.replace("vp.", "p.") + " ORDER BY 1", va2)],
             "oses": [r[0] for r in c.execute("SELECT DISTINCT e.os n FROM events e WHERE e.os IS NOT NULL AND" + scope + " ORDER BY n LIMIT 50", va2 + [since])],
-            "hosts": [r[0] for r in c.execute("SELECT DISTINCT e.host n FROM events e WHERE e.host IS NOT NULL AND" + scope + " ORDER BY n LIMIT 200", va2 + [since])],
+            "hosts": [r[0] for r in c.execute("SELECT DISTINCT e.host n FROM events e WHERE e.host IS NOT NULL AND" + scope + " ORDER BY n LIMIT 2000", va2 + [since])],
+            "groups": [{"id": g["id"], "name": g["name"], "members": g["members"]} for g in self.groups()],
         }
+        # people: one row per person (actor) with what they used; tools and packages per person come from two pair queries merged here
+        users = rows("SELECT " + actor + " AS name,COUNT(*) AS count," + cnt("use") + " AS uses," + cnt("install") + " AS installs," + cnt("error")
+                     + " AS errors," + cnt("publish") + " AS publishes,COUNT(DISTINCT e.package) AS packages,COUNT(DISTINCT COALESCE(e.source,'cli')) AS tools,"
+                     "COUNT(DISTINCT e.host) AS devices,MIN(e.ts) AS first,MAX(e.ts) AS last,MAX(CASE WHEN e.username IS NULL THEN 0 ELSE 1 END) AS signed_in "
+                     "FROM events e WHERE e.ts>=?" + pf + " GROUP BY 1 ORDER BY count DESC" + lim, [since] + pa)
+        per = {}
+        for r in c.execute("SELECT " + actor + ",COALESCE(e.source,'cli'),COUNT(*) FROM events e WHERE e.ts>=?" + pf + " GROUP BY 1,2", [since] + pa):
+            per.setdefault(r[0], {"tool_list": [], "package_list": []})["tool_list"].append({"name": r[1], "count": r[2]})
+        for r in c.execute("SELECT " + actor + ",e.package,COUNT(*) FROM events e WHERE e.ts>=?" + pf + " GROUP BY 1,2", [since] + pa):
+            per.setdefault(r[0], {"tool_list": [], "package_list": []})["package_list"].append({"name": r[1], "count": r[2]})
+        for u in users:
+            x = per.get(u["name"], {"tool_list": [], "package_list": []})
+            u["tool_list"] = sorted(x["tool_list"], key=lambda i: (-i["count"], i["name"] or ""))
+            u["package_list"] = sorted(x["package_list"], key=lambda i: (-i["count"], i["name"] or ""))
         stamps = [r[0] for r in c.execute("SELECT e.ts FROM events e WHERE e.ts>=?" + pf + " LIMIT 50000", [since] + pa)]
         heat = [[0] * 24 for _ in range(7)]                              # [weekday Mon..Sun][hour UTC]
         for t in stamps:
@@ -1656,15 +1697,16 @@ class Repos(SpaceRepos, PubSubRepos):
             heat[d.weekday()][d.hour] += 1
         return {
             "days": days, "package": package,
-            "filters": {"type": type, "user": user, "source": source, "kind": kind, "identity": identity, "host": host, "os": os, "q": q,
+            "filters": {"type": type, "user": user, "source": source, "kind": kind, "identity": identity, "host": host, "os": os, "q": q, "group": group,
                         "from": start_day.isoformat(), "to": (start_day + datetime.timedelta(days=days - 1)).isoformat()},
             "heatmap": heat,
-            "top_components": rows("SELECT e.component AS name,e.package AS package,COUNT(*) AS count FROM events e "
-                                   "WHERE e.component IS NOT NULL AND e.ts>=?" + pf + " GROUP BY e.component,e.package ORDER BY count DESC LIMIT 10", [since] + pa),
-            "by_host": rows("SELECT COALESCE(e.host,'unknown') AS name,COUNT(*) AS count FROM events e WHERE e.ts>=?" + pf +
-                            " GROUP BY 1 ORDER BY count DESC LIMIT 10", [since] + pa),
-            "by_os": rows("SELECT COALESCE(e.os,'unknown') AS name,COUNT(*) AS count FROM events e WHERE e.ts>=?" + pf +
-                          " GROUP BY 1 ORDER BY count DESC LIMIT 10", [since] + pa),
+            "top_components": rows("SELECT e.component AS name,e.package AS package,COUNT(*) AS count," + cnt("use") + " AS uses,"
+                                   "COUNT(DISTINCT " + actor + ") AS users," + cnt("error") + " AS errors FROM events e "
+                                   "WHERE e.component IS NOT NULL AND e.ts>=?" + pf + " GROUP BY e.component,e.package ORDER BY count DESC" + lim, [since] + pa),
+            "by_host": rows("SELECT COALESCE(e.host,'unknown') AS name,COUNT(*) AS count,COUNT(DISTINCT " + actor + ") AS users FROM events e WHERE e.ts>=?" + pf +
+                            " GROUP BY 1 ORDER BY count DESC" + lim, [since] + pa),
+            "by_os": rows("SELECT COALESCE(e.os,'unknown') AS name,COUNT(*) AS count,COUNT(DISTINCT " + actor + ") AS users FROM events e WHERE e.ts>=?" + pf +
+                          " GROUP BY 1 ORDER BY count DESC LIMIT 50", [since] + pa),
             "by_os_daily": os_daily,
             "by_identity": rows("SELECT CASE WHEN e.username IS NULL THEN 'anonymous' ELSE 'signed in' END AS name,COUNT(*) AS count FROM events e "
                                 "WHERE e.ts>=?" + pf + " GROUP BY 1 ORDER BY count DESC", [since] + pa),
@@ -1674,18 +1716,21 @@ class Repos(SpaceRepos, PubSubRepos):
             "active_packages": distinct(since, now + 1, "e.package"),
             "clients": distinct(since, now + 1, "e.client_id"),
             "daily": daily,
-            "top_packages": rows("SELECT e.package AS name,COUNT(*) AS count,SUM(e.kind='use') AS uses,SUM(e.kind='install') AS installs,"
-                                 "SUM(e.kind='error') AS errors FROM events e WHERE e.ts>=?" + pf +
-                                 " GROUP BY e.package ORDER BY count DESC LIMIT 10", [since] + pa),
+            "top_packages": rows("SELECT e.package AS name,COUNT(*) AS count," + cnt("use") + " AS uses," + cnt("install") + " AS installs,"
+                                 + cnt("update") + " AS updates," + cnt("error") + " AS errors,COUNT(DISTINCT " + actor + ") AS users,"
+                                 "COUNT(DISTINCT COALESCE(e.source,'cli')) AS tools,MAX(e.ts) AS last FROM events e WHERE e.ts>=?" + pf +
+                                 " GROUP BY e.package ORDER BY count DESC" + lim, [since] + pa),
             "top_reviewed": [dict(x, avg=round(float(x["avg"]), 2), score=round(float(x["score"]), 2)) for x in self.top_reviewed("reviews", 10, viewer)],
-            "top_developers": self._top_developers(since, pf, pa, 10),
+            "top_developers": self._top_developers(since, pf, pa, self.DASH_ROWS),
             "top_users": rows("SELECT " + self.actor_sql() + " AS name,COUNT(*) AS count FROM events e "
                               "WHERE e.ts>=? AND (e.username IS NOT NULL OR e.client_id IS NOT NULL)" + pf +
-                              " GROUP BY 1 ORDER BY count DESC LIMIT 10", [since] + pa),
+                              " GROUP BY 1 ORDER BY count DESC" + lim, [since] + pa),
+            "users": users,
             "by_type": rows("SELECT COALESCE(p.type,'unknown') AS name,COUNT(*) AS count FROM events e "
                             "LEFT JOIN packages p ON p.name=e.package WHERE e.ts>=?" + pf + " GROUP BY COALESCE(p.type,'unknown') ORDER BY count DESC", [since] + pa),
-            "by_source": rows("SELECT COALESCE(e.source,'cli') AS name,COUNT(*) AS count FROM events e WHERE e.ts>=?" + pf +
-                              " GROUP BY 1 ORDER BY count DESC", [since] + pa),
+            "by_source": rows("SELECT COALESCE(e.source,'cli') AS name,COUNT(*) AS count," + cnt("use") + " AS uses," + cnt("install") + " AS installs,"
+                              + cnt("error") + " AS errors,COUNT(DISTINCT " + actor + ") AS users,COUNT(DISTINCT e.package) AS packages,"
+                              "COUNT(DISTINCT e.host) AS devices FROM events e WHERE e.ts>=?" + pf + " GROUP BY 1 ORDER BY count DESC", [since] + pa),
             "recent": rows("SELECT e.ts,e.kind,e.package,e.version,e.component," + self.actor_sql() + " AS actor,"
                            "e.source FROM events e WHERE e.ts>=?" + pf + " ORDER BY e.id DESC LIMIT 20", [since] + pa),
         }

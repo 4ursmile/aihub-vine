@@ -136,7 +136,7 @@ aihub space set alice@q3-review --transition fade --autoplay 8 --loop --view ful
 aihub space set alice@dash --allow-site https://grafana.example.com --allow-site https://*.corp.example   # hub admins: the html page may iframe / fetch / post to these (replaces the list)
 aihub space set alice@dash --block-sites                      # hub admins: cut it off from other sites again (the default)
 aihub space url alice@q3-review --view full                   # link that opens full screen (--bare: no hub header)
-aihub space list [--mine] [--kind slides] [--since UNIX_TIME] | top | search WORDS | info REF | get REF -o file [--rev N] | rm REF -y   # --since: changed at/after, oldest first
+aihub space list [--mine|--shared] [--kind slides] [--tag miniapp] [--since UNIX_TIME] | top | search WORDS | info REF | get REF -o file [--rev N] | rm REF -y   # --since: changed at/after, oldest first
 aihub space comments alice@q3-review                          # threads, newest replies nested; --json for the raw list
 aihub space comment alice@q3-review "Typo here, @bob" --slide 4   # --reply ID answers a comment; @name / @group alerts that person or group on the hub (they must be able to open the space)
 aihub space resolve alice@q3-review 12 [--reopen]
