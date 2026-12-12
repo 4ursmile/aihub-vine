@@ -1890,3 +1890,11 @@ details[open]>summary .tchev{transform:rotate(90deg);color:var(--ink2)}
 .ma-app .btn.on{border-color:var(--accent);color:var(--accent2)}
 .ma-frame{background:var(--bg)}
 @media (max-width:860px){.ma-grid{grid-template-columns:1fr}.ma-page{padding:56px 16px 40px}.ma-page .phead{flex-direction:column;gap:10px}.ma-page .phead .acts{flex-wrap:wrap;width:100%}.ma-page .phead .acts .btn{flex:1 1 auto}.ma-bar{flex-direction:column;align-items:stretch}.ma-search{min-width:0}}
+/* sidebar chat row: one options button in the row flow (never over the title), right-click opens the same menu */
+.item>.x.more{display:none;flex:none;width:24px;height:24px;margin:-4px -6px -4px -4px;padding:0;opacity:1;color:var(--mute)}
+.item:hover>.x.more,.item:focus-within>.x.more,.item.menu>.x.more{display:grid}
+.item.menu{background:var(--hover);color:var(--ink)}.item.on.menu{background:var(--surface)}
+.item>.x.more[aria-expanded="true"]{background:var(--line);color:var(--ink)}
+@media (hover:none){.item>.x.more{display:grid}}
+@media(prefers-color-scheme:dark){.item.on.menu{background:var(--soft2)}}
+.hitems{grid-template-columns:minmax(0,1fr)}.hitems>.item{min-width:0}
